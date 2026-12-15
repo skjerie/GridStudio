@@ -1,0 +1,28 @@
+# .NET build & publish outputs
+bin/
+obj/
+publish/
+release/
+
+# Node / Vite UI build outputs
+ui/node_modules/
+ui/dist/
+
+# Binaries & installer artifacts
+*.exe
+*.dll
+*.pdb
+
+# Show files & backups
+*.sbk
+*.shw
+*.bak
+
+# IDE & OS metadata
+.vs/
+.vscode/
+.DS_Store
+Thumbs.db
+*.user
+*.suo
+installer/_test.sed
