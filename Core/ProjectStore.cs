@@ -42,7 +42,8 @@ public static class ProjectStore
 
         var byDmx = newPatch
             .Where(h => !string.IsNullOrEmpty(h.Dmx))
-            .ToDictionary(h => h.Dmx, StringComparer.OrdinalIgnoreCase);
+            .GroupBy(h => h.Dmx, StringComparer.OrdinalIgnoreCase)
+            .ToDictionary(g => g.Key, g => g.First(), StringComparer.OrdinalIgnoreCase);
 
         var byHead = newPatch
             .GroupBy(h => h.HeadNo)

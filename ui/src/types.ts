@@ -2,6 +2,10 @@ export type FixtureRole = "beam" | "wash" | "scena" | "fx" | "other";
 
 export type OrderMode =
   | "selection"
+  | "rows_lr"
+  | "rows_rl"
+  | "cols_tb"
+  | "cols_bt"
   | "x_asc"
   | "x_desc"
   | "y_asc"
@@ -70,6 +74,12 @@ export interface PatchHead {
   role: FixtureRole | string;
   duplicateHeadNo: boolean;
   missing: boolean;
+  /** Elements (cells) of a multi-element fixture; absent or 1 for ordinary heads. */
+  elementCount?: number;
+  /** The console says this head has separate sections, though not always how many. */
+  multiElement?: boolean;
+  /** Specific element number (1-based) when dragging or placing a single cell. */
+  elementNo?: number;
 }
 
 export interface GridCell {
@@ -85,18 +95,13 @@ export interface GridCell {
   missing: boolean;
 }
 
-export interface PlacementMode {
-  heads: PatchHead[];
-  orientation: "horizontal" | "vertical";
-  reverse: boolean;
-}
-
 export interface SubgroupDef {
   id: string;
   name: string;
   groupNo: number;
   orderMode: OrderMode;
   headNos: number[];
+  headTokens?: string[];
   dmxKeys: string[];
   enabled: boolean;
 }
@@ -126,6 +131,10 @@ export interface GridTab {
   cells: GridCell[];
   subgroups: SubgroupDef[];
   segments?: SegmentDef[];
+  /** This grid mirrors the one open in the MagicQ Outputs window. */
+  mirror?: boolean;
+  /** Layout signature at the last exchange with the console; tells an edit made here from one made there. */
+  syncedSig?: string;
 }
 
 export interface GridProject {
@@ -135,20 +144,21 @@ export interface GridProject {
   magicQUrl: string;
   showDir: string;
   csvFileName: string;
-  showFilePath: string;
   patch: PatchHead[];
   cells: GridCell[];
   subgroups: SubgroupDef[];
   grids?: GridTab[];
   activeGridId?: string;
+  /** The show this work belongs to. Travels with the project, so a late save cannot land in another show. */
+  showId?: string;
   osc: OscConfig;
 }
 
+/** A group as the console's web page shows it: no list of heads there. */
 export interface OccupiedGroup {
   id: number;
   name: string;
   count: number;
-  dmxList?: string[];
 }
 
 export type PaletteKind = "intensity" | "position" | "colour" | "beam";
@@ -164,6 +174,15 @@ export interface LivePlanResult {
   height: number;
   cells: GridCell[];
   intensities: Record<string, number>;
+  /** Highest element number per head seen on the plan, e.g. {"101": 18}. */
+  elementCounts?: Record<string, number>;
+}
+
+export interface LiveOutputsResult {
+  intensities: Record<string, number>;
+  /** Which view the Outputs window shows; 5 is Plan. */
+  view: number;
+  plan: LivePlanResult | null;
 }
 
 export interface OscLogEntry {
@@ -181,14 +200,6 @@ export interface CsvExportResult {
   width: number;
   height: number;
   nonEmptyCells: number;
-}
-
-export interface PatchSyncResult {
-  project: GridProject;
-  addedCount: number;
-  missingCount: number;
-  duplicateHeadNoCount: number;
-  missingHeadNos: number[];
 }
 
 export function cellKey(x: number, y: number): string {

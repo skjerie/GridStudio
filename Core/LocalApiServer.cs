@@ -1,5 +1,6 @@
 using System.IO;
 using System.Net;
+using System.Net.Http;
 using System.Net.NetworkInformation;
 using System.Net.Sockets;
 using System.Reflection;
@@ -25,15 +26,14 @@ public sealed class LocalApiServer : IDisposable
     private readonly string? _uiDistPath;
     private readonly Dictionary<string, string> _embeddedUi = new(StringComparer.OrdinalIgnoreCase);
     private readonly OscGroupService _osc = new();
-    private readonly ArtNetMonitor _artNet = new();
-    private readonly object _dimmerGate = new();
-    private Dictionary<int, List<int>> _dimmerMap = [];
-    private string _dimmerSourcePath = "";
-    private DateTime _dimmerLoadedUtc = DateTime.MinValue;
+    private readonly LiveLinkStore _link = new();
+    private readonly ShowStore _shows = new();
+    private readonly SemaphoreSlim _pushGate = new(1, 1);
+    private (int GridId, string Print, DateTime At) _lastPush;
     private TcpListener? _listener;
     private CancellationTokenSource? _cts;
 
-    public int Port { get; private set; } = 8790;
+    public int Port { get; private set; } = AppPaths.Port;
     public bool HasUi =>
         (!string.IsNullOrWhiteSpace(_uiDistPath) && File.Exists(Path.Combine(_uiDistPath, "index.html"))) ||
         _embeddedUi.ContainsKey("index.html");
@@ -55,7 +55,6 @@ public sealed class LocalApiServer : IDisposable
     public void Start()
     {
         _cts = new CancellationTokenSource();
-        _artNet.Start();
         try
         {
             _listener = new TcpListener(IPAddress.Any, Port);
@@ -108,6 +107,18 @@ public sealed class LocalApiServer : IDisposable
 
                 if (route.StartsWith("/api/", StringComparison.OrdinalIgnoreCase))
                 {
+                    if (!IsOwnHost(req.Host) || !IsSameOrigin(req.Host, req.Origin))
+                    {
+                        await WriteJson(stream, "403 Forbidden",
+                            new { ok = false, error = "Запрос с чужого сайта отклонён." }, ct);
+                        return;
+                    }
+                    if (TouchesDisk(route) && !IsThisComputer(client))
+                    {
+                        await WriteJson(stream, "403 Forbidden",
+                            new { ok = false, error = "Файлы открываются и сохраняются только на самом компьютере." }, ct);
+                        return;
+                    }
                     await HandleApiAsync(stream, req.Method, route, query, req.Body, ct);
                     return;
                 }
@@ -117,6 +128,19 @@ public sealed class LocalApiServer : IDisposable
             catch { }
         }
     }
+
+    /// <summary>
+    /// Routes that take a path on the disk or open a dialog on the PC. The server listens on the whole network
+    /// for tablets, and nobody out there may read or write files here.
+    /// </summary>
+    private static bool TouchesDisk(string route) => route is
+        "/api/grid/import" or "/api/grid/export" or "/api/grid/export-subgroups" or
+        "/api/patch/csv" or "/api/project/load" or "/api/project/save" or "/api/link/forget" or
+        "/api/link/pick-folder" or "/api/shows/delete" || route.StartsWith("/api/dialog/", StringComparison.Ordinal);
+
+    private static bool IsThisComputer(TcpClient client) =>
+        client.Client.RemoteEndPoint is IPEndPoint { Address: var a } &&
+        IPAddress.IsLoopback(a.IsIPv4MappedToIPv6 ? a.MapToIPv4() : a);
 
     private async Task HandleApiAsync(
         NetworkStream stream,
@@ -132,11 +156,10 @@ public sealed class LocalApiServer : IDisposable
             {
                 case "/api/health" when method == "GET":
                 {
-                    var defaultShowDir = Path.Combine(
-                        Environment.GetFolderPath(Environment.SpecialFolder.MyDocuments),
-                        "MagicQ",
-                        "show");
-                    await WriteJson(stream, "200 OK", new { ok = true, port = Port, oscRunning = _osc.IsRunning, defaultShowDir }, ct);
+                    var documentsDir = Path.Combine(
+                        Environment.GetFolderPath(Environment.SpecialFolder.MyDocuments), "Grid Studio");
+                    await WriteJson(stream, "200 OK",
+                        new { ok = true, port = Port, oscRunning = _osc.IsRunning, documentsDir, linkFolder = _link.Folder }, ct);
                     return;
                 }
 
@@ -157,7 +180,7 @@ public sealed class LocalApiServer : IDisposable
                         name = a.Name,
                         ip = a.Ip,
                         kind = a.Kind,
-                        label = $"{a.Kind} · {a.Ip} ({a.Name})"
+                        label = $"{a.Kind} {a.Ip} ({a.Name})"
                     }).ToList();
                     await WriteJson(stream, "200 OK", new
                     {
@@ -209,7 +232,6 @@ public sealed class LocalApiServer : IDisposable
                         latencyMs,
                         httpMessage,
                         isLocal = MagicQPatchService.IsLocalUrl(httpUrl),
-                        artNetActive = _artNet.IsReceivingRecent,
                         oscTarget = $"{cleanHost}:{targetPort}"
                     }, ct);
                     return;
@@ -219,51 +241,10 @@ public sealed class LocalApiServer : IDisposable
                 {
                     using var doc = JsonDocument.Parse(string.IsNullOrWhiteSpace(body) ? "{}" : body);
                     var url = doc.RootElement.TryGetProperty("url", out var u) ? u.GetString() ?? "" : "";
-                    var showDir = doc.RootElement.TryGetProperty("showDir", out var sd) ? sd.GetString() ?? "" : "";
-                    var showFilePath = doc.RootElement.TryGetProperty("showFilePath", out var sfp) ? sfp.GetString() ?? "" : "";
-
-                    bool isLocal = MagicQPatchService.IsLocalUrl(url);
-                    bool hasExplicitShow = !string.IsNullOrWhiteSpace(showFilePath) && File.Exists(showFilePath);
-
-                    List<PatchHead> httpHeads = [];
-                    Exception? httpErr = null;
-                    try
-                    {
-                        httpHeads = await MagicQPatchService.FetchLivePatchAsync(url, ct);
-                    }
-                    catch (Exception ex) when (isLocal || hasExplicitShow)
-                    {
-                        httpErr = ex;
-                    }
-
-                    string? activeShow = hasExplicitShow
-                        ? showFilePath
-                        : (isLocal ? MagicQPatchService.FindActiveShowFile(showDir) : null);
-
-                    if (!string.IsNullOrWhiteSpace(activeShow))
-                    {
-                        RefreshDimmerMap(activeShow);
-                        var shwHeads = MagicQPatchService.ParseShowFilePatch(activeShow);
-                        if (shwHeads.Count > httpHeads.Count)
-                        {
-                            await WriteJson(stream, "200 OK", new
-                            {
-                                ok = true,
-                                heads = shwHeads,
-                                source = Path.GetFileName(activeShow)
-                            }, ct);
-                            return;
-                        }
-                    }
-
-                    if (httpHeads.Count > 0)
-                    {
-                        var sourceUrl = string.IsNullOrWhiteSpace(url) ? "http://127.0.0.1:8080" : url.Trim();
-                        await WriteJson(stream, "200 OK", new { ok = true, heads = httpHeads, source = sourceUrl }, ct);
-                        return;
-                    }
-
-                    throw httpErr ?? new InvalidOperationException("Не удалось загрузить патч из MagicQ.");
+                    bool passive = doc.RootElement.TryGetProperty("passive", out var ps) && ps.ValueKind == JsonValueKind.True;
+                    var heads = await MagicQPatchService.FetchLivePatchAsync(url, passive, ct);
+                    await WriteJson(stream, "200 OK", new { ok = true, heads }, ct);
+                    return;
                 }
 
                 case "/api/dialog/open-file" when method == "POST":
@@ -272,13 +253,9 @@ public sealed class LocalApiServer : IDisposable
                     var title = doc.RootElement.TryGetProperty("title", out var t) ? t.GetString() ?? "Выбор файла" : "Выбор файла";
                     var filter = doc.RootElement.TryGetProperty("filter", out var f) ? f.GetString() ?? "Все файлы (*.*)|*.*" : "Все файлы (*.*)|*.*";
                     var initialDir = doc.RootElement.TryGetProperty("initialDir", out var d) ? d.GetString() ?? "" : "";
-                    var defaultShowDir = Path.Combine(
-                        Environment.GetFolderPath(Environment.SpecialFolder.MyDocuments),
-                        "MagicQ",
-                        "show");
                     var resolvedDir = Directory.Exists(initialDir)
                         ? initialDir
-                        : (Directory.Exists(defaultShowDir) ? defaultShowDir : Environment.GetFolderPath(Environment.SpecialFolder.MyDocuments));
+                        : Environment.GetFolderPath(Environment.SpecialFolder.MyDocuments);
 
                     string? selectedPath = null;
                     await Application.Current.Dispatcher.InvokeAsync(() =>
@@ -304,13 +281,9 @@ public sealed class LocalApiServer : IDisposable
                     using var doc = JsonDocument.Parse(string.IsNullOrWhiteSpace(body) ? "{}" : body);
                     var title = doc.RootElement.TryGetProperty("title", out var t) ? t.GetString() ?? "Выбор папки" : "Выбор папки";
                     var initialDir = doc.RootElement.TryGetProperty("initialDir", out var d) ? d.GetString() ?? "" : "";
-                    var defaultShowDir = Path.Combine(
-                        Environment.GetFolderPath(Environment.SpecialFolder.MyDocuments),
-                        "MagicQ",
-                        "show");
                     var resolvedDir = Directory.Exists(initialDir)
                         ? initialDir
-                        : (Directory.Exists(defaultShowDir) ? defaultShowDir : Environment.GetFolderPath(Environment.SpecialFolder.MyDocuments));
+                        : Environment.GetFolderPath(Environment.SpecialFolder.MyDocuments);
 
                     string? selectedPath = null;
                     await Application.Current.Dispatcher.InvokeAsync(() =>
@@ -338,12 +311,64 @@ public sealed class LocalApiServer : IDisposable
                     return;
                 }
 
-                case "/api/groups/occupied" when method == "POST":
+                case "/api/link" when method == "GET":
+                    await WriteJson(stream, "200 OK", new { ok = true, folder = _link.Folder }, ct);
+                    return;
+
+                case "/api/link/pick-folder" when method == "POST":
                 {
-                    using var doc = JsonDocument.Parse(string.IsNullOrWhiteSpace(body) ? "{}" : body);
-                    var showPath = doc.RootElement.TryGetProperty("showPath", out var p) ? p.GetString() ?? "" : "";
-                    var groups = MagicQPatchService.ReadOccupiedGroups(showPath);
-                    await WriteJson(stream, "200 OK", new { ok = true, groups }, ct);
+                    // The folder can only come from this dialog, answered at the PC itself: a tablet or a web page
+                    // on the network can push the grid, but can never say where on the disk it goes.
+                    string? picked = null;
+                    await Application.Current.Dispatcher.InvokeAsync(() =>
+                    {
+                        var dlg = new Microsoft.Win32.OpenFolderDialog
+                        {
+                            Title = "Папка, из которой MagicQ читает файлы сеток (grid*.csv)",
+                            InitialDirectory = Directory.Exists(_link.Folder)
+                                ? _link.Folder
+                                : new[] { @"MagicQ\show", @"MagicQ", "" }
+                                    .Select(d => Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.MyDocuments), d))
+                                    .First(d => d.EndsWith('\\') || Directory.Exists(d)),
+                            Multiselect = false
+                        };
+                        if (dlg.ShowDialog(Application.Current.MainWindow) == true)
+                            picked = dlg.FolderName;
+                    });
+                    if (!string.IsNullOrWhiteSpace(picked)) _link.SetFolder(picked);
+                    await WriteJson(stream, "200 OK", new { ok = true, folder = _link.Folder, picked = picked != null }, ct);
+                    return;
+                }
+
+                case "/api/link/forget" when method == "POST":
+                    _link.SetFolder("");
+                    await WriteJson(stream, "200 OK", new { ok = true, folder = "" }, ct);
+                    return;
+
+                case "/api/grid/push" when method == "POST":
+                {
+                    var req = JsonSerializer.Deserialize<GridPushRequest>(body, JsonOpts)
+                              ?? throw new InvalidDataException("Некорректный запрос отправки сетки.");
+                    // The PC and a tablet may both be sending: the same grid a moment later is the same edit, seen by the other.
+                    var print = $"{req.Width}x{req.Height} " + string.Join(' ', req.Cells.Select(c => $"{c.X},{c.Y}={c.HeadNo}.{c.ElementNo}"));
+                    await _pushGate.WaitAsync(ct);
+                    try
+                    {
+                        if (_lastPush.GridId == req.GridId && _lastPush.Print == print && DateTime.UtcNow - _lastPush.At < TimeSpan.FromSeconds(5))
+                        {
+                            await WriteJson(stream, "200 OK", new { ok = true, message = "Уже отправлено", logs = _osc.GetLogs() }, ct);
+                            return;
+                        }
+                        var res = _link.WriteGrid(req);
+                        var (ok, summary) = await _osc.LoadGridAsync(req.Config, req.GridId, res.NonEmptyCells);
+                        if (ok) _lastPush = (req.GridId, print, DateTime.UtcNow);
+                        await WriteJson(stream, ok ? "200 OK" : "400 Bad Request",
+                            new { ok, message = summary, error = ok ? null : summary, result = res, logs = _osc.GetLogs() }, ct);
+                    }
+                    finally
+                    {
+                        _pushGate.Release();
+                    }
                     return;
                 }
 
@@ -378,8 +403,7 @@ public sealed class LocalApiServer : IDisposable
                     var results = new List<CsvExportResult>();
                     foreach (var sg in req.Subgroups.Where(s => s.Enabled && s.GroupNo > 0))
                     {
-                        var headSet = sg.HeadNos.ToHashSet();
-                        var subCells = req.Cells.Where(c => headSet.Contains(c.HeadNo)).ToList();
+                        var subCells = GridCsvService.CellsOfSubgroup(req.Cells, sg);
                         var filePath = Path.Combine(req.ShowDir, $"grid{100 + sg.GroupNo}.csv");
                         results.Add(GridCsvService.ExportGridCsv(
                             filePath, req.Width, req.Height, subCells, req.CreateBackup));
@@ -410,17 +434,15 @@ public sealed class LocalApiServer : IDisposable
 
                 case "/api/session" when method == "GET":
                 {
-                    GridProject? session = null;
-                    if (File.Exists(SessionFilePath))
-                    {
-                        try
-                        {
-                            var json = await File.ReadAllTextAsync(SessionFilePath, Encoding.UTF8, ct);
-                            session = JsonSerializer.Deserialize<GridProject>(json, JsonOpts);
-                        }
-                        catch { }
-                    }
-                    await WriteJson(stream, "200 OK", new { ok = true, project = session }, ct);
+                    var (id, project, rev) = _shows.Current();
+                    await WriteJson(stream, "200 OK", new { ok = true, showId = id, project, rev }, ct);
+                    return;
+                }
+
+                case "/api/session/rev" when method == "GET":
+                {
+                    var (id, rev) = _shows.CurrentRev();
+                    await WriteJson(stream, "200 OK", new { ok = true, showId = id, rev }, ct);
                     return;
                 }
 
@@ -428,13 +450,51 @@ public sealed class LocalApiServer : IDisposable
                 {
                     var project = JsonSerializer.Deserialize<GridProject>(string.IsNullOrWhiteSpace(body) ? "{}" : body, JsonOpts)
                                   ?? throw new InvalidDataException("Некорректные данные сеанса.");
-                    var dir = Path.GetDirectoryName(SessionFilePath);
-                    if (!string.IsNullOrWhiteSpace(dir))
-                        Directory.CreateDirectory(dir);
-                    var tmp = SessionFilePath + ".tmp";
-                    await File.WriteAllTextAsync(tmp, JsonSerializer.Serialize(project, JsonOpts), new UTF8Encoding(false), ct);
-                    File.Move(tmp, SessionFilePath, overwrite: true);
-                    await WriteJson(stream, "200 OK", new { ok = true, path = SessionFilePath }, ct);
+                    // A page left open from before an update knows nothing of the others and would write over them.
+                    if (!query.StartsWith("rev=") || !long.TryParse(query[4..], out var since))
+                        throw new InvalidDataException("Программа обновилась. Обнови страницу.");
+                    var (saved, rev, newer) = _shows.Save(project, since);
+                    await WriteJson(stream, "200 OK", new { ok = true, saved, rev, project = newer }, ct);
+                    return;
+                }
+
+                case "/api/shows/state" when method == "POST":
+                {
+                    // Null: the console does not answer. Empty: it does, but does not tell the name of its show.
+                    var req = ShowRequest(body);
+                    var url = MagicQPatchService.NormalizeBaseUrl(req.Url);
+                    if (req.Fresh) ShowWatch.AskAgain(url);
+                    var consoleShow = await ShowWatch.NameAsync(url, ct);
+                    var list = _shows.List();
+                    await WriteJson(stream, "200 OK", new { ok = true, current = list.Current, shows = list.Shows, consoleShow }, ct);
+                    return;
+                }
+
+                case "/api/shows/open" when method == "POST":
+                {
+                    var id = ShowRequest(body).Id;
+                    var (project, rev) = _shows.Open(id);
+                    await WriteJson(stream, "200 OK", new { ok = true, showId = id, project, rev }, ct);
+                    return;
+                }
+
+                case "/api/shows/create" when method == "POST":
+                {
+                    var r = ShowRequest(body);
+                    var (project, rev) = _shows.Create(r.Name, r.Project ?? new GridProject(), r.ConsoleShow);
+                    await WriteJson(stream, "200 OK", new { ok = true, showId = project.ShowId, project, rev }, ct);
+                    return;
+                }
+
+                case "/api/shows/rename" when method == "POST":
+                case "/api/shows/bind" when method == "POST":
+                case "/api/shows/delete" when method == "POST":
+                {
+                    var r = ShowRequest(body);
+                    if (route.EndsWith("rename")) _shows.Rename(r.Id, r.Name);
+                    else if (route.EndsWith("bind")) _shows.Bind(r.Id, r.ConsoleShow);
+                    else _shows.Delete(r.Id);
+                    await WriteJson(stream, "200 OK", new { ok = true, shows = _shows.List().Shows }, ct);
                     return;
                 }
 
@@ -479,9 +539,7 @@ public sealed class LocalApiServer : IDisposable
                 {
                     using var doc = JsonDocument.Parse(string.IsNullOrWhiteSpace(body) ? "{}" : body);
                     var url = doc.RootElement.TryGetProperty("url", out var u) ? u.GetString() ?? "" : "";
-                    var showDir = doc.RootElement.TryGetProperty("showDir", out var sd) ? sd.GetString() ?? "" : "";
-                    var showFilePath = doc.RootElement.TryGetProperty("showFilePath", out var sfp) ? sfp.GetString() ?? "" : "";
-                    var groups = await MagicQPatchService.FetchLiveGroupsAsync(url, showDir, showFilePath, ct);
+                    var groups = await MagicQPatchService.FetchLiveGroupsAsync(url, ct);
                     await WriteJson(stream, "200 OK", new { ok = true, groups }, ct);
                     return;
                 }
@@ -490,23 +548,9 @@ public sealed class LocalApiServer : IDisposable
                 {
                     using var doc = JsonDocument.Parse(string.IsNullOrWhiteSpace(body) ? "{}" : body);
                     var url = doc.RootElement.TryGetProperty("url", out var u) ? u.GetString() ?? "" : "";
-                    var showDir = doc.RootElement.TryGetProperty("showDir", out var sd) ? sd.GetString() ?? "" : "";
-                    var showFilePath = doc.RootElement.TryGetProperty("showFilePath", out var sfp) ? sfp.GetString() ?? "" : "";
-
-                    bool canUseShowMap = MagicQPatchService.IsLocalUrl(url) ||
-                                         (!string.IsNullOrWhiteSpace(showFilePath) && File.Exists(showFilePath));
-                    if (canUseShowMap)
-                    {
-                        var dmap = EnsureDimmerMap(showDir, showFilePath);
-                        if (_artNet.TryGetHeadIntensities(dmap, out var artIntensities))
-                        {
-                            await WriteJson(stream, "200 OK", new { ok = true, intensities = artIntensities, source = "artnet" }, ct);
-                            return;
-                        }
-                    }
-
                     var result = await MagicQPatchService.FetchLiveActiveOutputsAsync(url, ct);
-                    await WriteJson(stream, "200 OK", new { ok = true, intensities = result.Intensities, source = "http" }, ct);
+                    await WriteJson(stream, "200 OK",
+                        new { ok = true, intensities = result.Intensities, view = result.View, plan = result.Plan }, ct);
                     return;
                 }
 
@@ -572,7 +616,8 @@ public sealed class LocalApiServer : IDisposable
                         ? gsEl.Deserialize<List<int>>(JsonOpts) ?? []
                         : [];
                     var label = doc.RootElement.TryGetProperty("label", out var lEl) ? lEl.GetString() ?? "" : "";
-                    var (ok, summary) = await _osc.SelectMagicQGroupsAsync(cfg, groupNos, label);
+                    var magicQUrl = doc.RootElement.TryGetProperty("magicQUrl", out var muEl) ? muEl.GetString() : null;
+                    var (ok, summary) = await _osc.SelectMagicQGroupsAsync(cfg, groupNos, label, magicQUrl);
                     await WriteJson(stream, ok ? "200 OK" : "400 Bad Request",
                         new { ok, message = summary, logs = _osc.GetLogs() }, ct);
                     return;
@@ -592,7 +637,16 @@ public sealed class LocalApiServer : IDisposable
                     {
                         headNos = hEl.Deserialize<List<int>>(JsonOpts);
                     }
-                    var (ok, summary) = await _osc.SendConsoleActionAsync(cfg, action, headNos, label);
+                    List<string>? headTokens = null;
+                    if (doc.RootElement.TryGetProperty("headTokens", out var htEl) &&
+                        htEl.ValueKind == JsonValueKind.Array)
+                    {
+                        headTokens = htEl.Deserialize<List<string>>(JsonOpts);
+                    }
+                    var magicQUrl = doc.RootElement.TryGetProperty("magicQUrl", out var muEl)
+                        ? muEl.GetString()
+                        : null;
+                    var (ok, summary) = await _osc.SendConsoleActionAsync(cfg, action, headNos, label, headTokens, magicQUrl);
                     await WriteJson(stream, ok ? "200 OK" : "400 Bad Request",
                         new { ok, message = summary, logs = _osc.GetLogs() }, ct);
                     return;
@@ -702,6 +756,9 @@ public sealed class LocalApiServer : IDisposable
             ".css" => "text/css; charset=utf-8",
             ".svg" => "image/svg+xml",
             ".png" => "image/png",
+            ".woff2" => "font/woff2",
+            ".woff" => "font/woff",
+            ".ttf" => "font/ttf",
             ".ico" => "image/x-icon",
             ".webmanifest" => "application/manifest+json; charset=utf-8",
             ".json" => "application/json; charset=utf-8",
@@ -709,7 +766,7 @@ public sealed class LocalApiServer : IDisposable
             _ => "application/octet-stream"
         };
 
-    private sealed record HttpReq(string Method, string Path, string Body);
+    private sealed record HttpReq(string Method, string Path, string Body, string Host, string Origin);
 
     private static async Task<HttpReq?> ReadHttpRequest(NetworkStream stream, CancellationToken ct)
     {
@@ -734,8 +791,11 @@ public sealed class LocalApiServer : IDisposable
         if (first.Length < 2) return null;
 
         int contentLen = 0;
+        string host = "", origin = "";
         foreach (var line in lines.Skip(1))
         {
+            if (line.StartsWith("Host:", StringComparison.OrdinalIgnoreCase)) host = line[5..].Trim();
+            if (line.StartsWith("Origin:", StringComparison.OrdinalIgnoreCase)) origin = line[7..].Trim();
             if (line.StartsWith("Content-Length:", StringComparison.OrdinalIgnoreCase) &&
                 int.TryParse(line.Split(':', 2)[1].Trim(), out var len))
             {
@@ -753,7 +813,30 @@ public sealed class LocalApiServer : IDisposable
         var all = ms.ToArray();
         var bodyLen = Math.Min(contentLen, Math.Max(0, all.Length - bodyStart));
         var body = bodyLen > 0 ? Encoding.UTF8.GetString(all, bodyStart, bodyLen) : "";
-        return new HttpReq(first[0].ToUpperInvariant(), first[1], body);
+        return new HttpReq(first[0].ToUpperInvariant(), first[1], body, host, origin);
+    }
+
+    /// <summary>
+    /// The API drives a lighting console, so only its own page may call it. A site open in the same browser
+    /// sends its own Origin and is turned away; requests without Origin (scripts, curl) are allowed.
+    /// </summary>
+    public static bool IsSameOrigin(string host, string origin) =>
+        string.IsNullOrEmpty(origin) ||
+        (Uri.TryCreate(origin, UriKind.Absolute, out var o) &&
+         string.Equals(o.Authority, host, StringComparison.OrdinalIgnoreCase));
+
+    /// <summary>
+    /// The page is opened by address or by the PC's own name. Any other name in Host is a foreign site whose
+    /// domain was pointed at this PC to get around the origin check.
+    /// </summary>
+    public static bool IsOwnHost(string host)
+    {
+        if (string.IsNullOrEmpty(host)) return true;
+        if (!Uri.TryCreate("http://" + host, UriKind.Absolute, out var u)) return false;
+        if (u.HostNameType is UriHostNameType.IPv4 or UriHostNameType.IPv6 || u.IsLoopback) return true;
+        var pc = Environment.MachineName;
+        return u.Host.Equals(pc, StringComparison.OrdinalIgnoreCase) ||
+               u.Host.Equals(pc + ".local", StringComparison.OrdinalIgnoreCase);
     }
 
     private static int IndexOfHeaderEnd(byte[] arr, int len)
@@ -783,9 +866,6 @@ public sealed class LocalApiServer : IDisposable
             $"HTTP/1.1 {status}\r\n" +
             $"Content-Type: {contentType}\r\n" +
             $"Content-Length: {body.Length}\r\n" +
-            "Access-Control-Allow-Origin: *\r\n" +
-            "Access-Control-Allow-Methods: GET, POST, OPTIONS\r\n" +
-            "Access-Control-Allow-Headers: Content-Type\r\n" +
             "Cache-Control: no-store\r\n" +
             "Connection: close\r\n\r\n";
         var headBytes = Encoding.ASCII.GetBytes(head);
@@ -793,56 +873,25 @@ public sealed class LocalApiServer : IDisposable
         if (body.Length > 0) await stream.WriteAsync(body, ct);
     }
 
-    private static string SessionFilePath => Path.Combine(
-        Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData),
-        "MagicQ Grid Studio",
-        "session.json");
-
-    private void RefreshDimmerMap(string showFilePath)
+    private sealed class ShowRequestBody
     {
-        try
-        {
-            var parsed = MagicQPatchService.ParseShowDimmerChannels(showFilePath);
-            if (parsed.Count > 0)
-            {
-                lock (_dimmerGate)
-                {
-                    _dimmerMap = parsed;
-                    _dimmerSourcePath = showFilePath;
-                    _dimmerLoadedUtc = DateTime.UtcNow;
-                }
-            }
-        }
-        catch { }
+        public string Id { get; set; } = "";
+        public string Name { get; set; } = "";
+        public string Url { get; set; } = "";
+        public string ConsoleShow { get; set; } = "";
+        /// <summary>The user is looking at the shows: a show saved under a new name looks the same otherwise.</summary>
+        public bool Fresh { get; set; }
+        public GridProject? Project { get; set; }
     }
 
-    private Dictionary<int, List<int>> EnsureDimmerMap(string? showDir, string? explicitShowFile = null)
-    {
-        var activeShow = !string.IsNullOrWhiteSpace(explicitShowFile) && File.Exists(explicitShowFile)
-            ? explicitShowFile
-            : MagicQPatchService.FindActiveShowFile(showDir);
-        if (string.IsNullOrWhiteSpace(activeShow))
-            return [];
-
-        lock (_dimmerGate)
-        {
-            if (_dimmerMap.Count > 0 &&
-                string.Equals(_dimmerSourcePath, activeShow, StringComparison.OrdinalIgnoreCase) &&
-                (DateTime.UtcNow - _dimmerLoadedUtc).TotalSeconds < 15)
-            {
-                return _dimmerMap;
-            }
-        }
-        RefreshDimmerMap(activeShow);
-        lock (_dimmerGate) return _dimmerMap;
-    }
+    private static ShowRequestBody ShowRequest(string body) =>
+        JsonSerializer.Deserialize<ShowRequestBody>(string.IsNullOrWhiteSpace(body) ? "{}" : body, JsonOpts) ?? new ShowRequestBody();
 
     public void Dispose()
     {
         _cts?.Cancel();
         try { _listener?.Stop(); } catch { }
         _osc.Dispose();
-        _artNet.Dispose();
     }
 
     private sealed record LanAdapter(string Name, string Ip, string Kind, bool IsArtNet, int Priority);

@@ -4,10 +4,11 @@
   "description": "Master Grid & MagicQ Remote via PC Relay",
   "start_url": "/?touch=1",
   "display": "standalone",
-  "orientation": "landscape",
-  "background_color": "#0a0c10",
-  "theme_color": "#0a0c10",
+  "orientation": "any",
+  "background_color": "#191b1e",
+  "theme_color": "#191b1e",
   "icons": [
+    { "src": "/icon-512.png", "sizes": "512x512", "type": "image/png", "purpose": "any maskable" },
     {
       "src": "/icon.svg",
       "sizes": "any",

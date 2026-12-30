@@ -247,3 +247,32 @@ test("getSegmentOrderedCells and upsertSubgroupsFromSegments create/update subgr
   assert.equal(single.id, "custom-id");
   assert.equal(single.groupNo, 25);
 });
+
+test("a segment made of one bar follows every element of the bar", () => {
+  const before = Array.from({ length: 6 }, (_, i) => elementCell(i + 1, 1, i + 1));
+  const after = Array.from({ length: 6 }, (_, i) => elementCell(3, i + 2, i + 1));
+  const seg: SegmentDef = {
+    id: "s",
+    name: "Bar",
+    cellKeys: before.map((c) => `${c.x},${c.y}`),
+    direction: "lr",
+  };
+  const [moved] = remapSegmentsForCells([seg], before, after);
+  assert.deepEqual(moved.cellKeys, after.map((c) => `${c.x},${c.y}`));
+  const { nextSubgroups } = upsertSubgroupsFromSegments(after, [{ ...moved, direction: "bt" }], []);
+  assert.deepEqual(nextSubgroups[0].headTokens, ["40.6", "40.5", "40.4", "40.3", "40.2", "40.1"]);
+});
+
+function elementCell(x: number, y: number, elementNo: number): GridCell {
+  return {
+    x,
+    y,
+    headNo: 40,
+    elementNo,
+    dmx: "1-001",
+    label: "Bar",
+    role: "wash",
+    duplicateHeadNo: false,
+    missing: false,
+  };
+}

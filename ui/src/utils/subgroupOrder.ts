@@ -1,5 +1,5 @@
 import type { GridCell, OrderMode } from "../types";
-import { computeGeometricOrder } from "./geometryOrder";
+import { computeGeometricOrder, splitOddEven } from "./geometryOrder.ts";
 
 export function orderCells(
   cells: GridCell[],
@@ -37,37 +37,33 @@ export function buildSlicesFromCells(cells: GridCell[], preset: SlicePreset): Ge
 
   switch (preset) {
     case "top_half":
-      return [{ name: "Верх", orderMode: "x_asc", cells: orderCells(cells.filter((c) => c.y <= midY), "x_asc") }];
+      return [{ name: "Верх", orderMode: "rows_lr", cells: orderCells(cells.filter((c) => c.y <= midY), "rows_lr") }];
     case "bottom_half":
-      return [{ name: "Низ", orderMode: "x_asc", cells: orderCells(cells.filter((c) => c.y > midY), "x_asc") }];
+      return [{ name: "Низ", orderMode: "rows_lr", cells: orderCells(cells.filter((c) => c.y > midY), "rows_lr") }];
     case "left_half":
-      return [{ name: "Лево", orderMode: "y_asc", cells: orderCells(cells.filter((c) => c.x <= midX), "y_asc") }];
+      return [{ name: "Левая половина", orderMode: "cols_tb", cells: orderCells(cells.filter((c) => c.x <= midX), "cols_tb") }];
     case "right_half":
-      return [{ name: "Право", orderMode: "y_asc", cells: orderCells(cells.filter((c) => c.x > midX), "y_asc") }];
-    case "odd": {
-      const s = orderCells(cells, "x_asc");
-      return [{ name: "Нечёт", orderMode: "selection", cells: s.filter((_, i) => i % 2 === 0) }];
-    }
-    case "even": {
-      const s = orderCells(cells, "x_asc");
-      return [{ name: "Чёт", orderMode: "selection", cells: s.filter((_, i) => i % 2 === 1) }];
-    }
+      return [{ name: "Правая половина", orderMode: "cols_tb", cells: orderCells(cells.filter((c) => c.x > midX), "cols_tb") }];
+    case "odd":
+      return [{ name: "Нечётные", orderMode: "selection", cells: splitOddEven(cells).odds }];
+    case "even":
+      return [{ name: "Чётные", orderMode: "selection", cells: splitOddEven(cells).evens }];
     case "edges_in":
       return [{ name: "Края→Центр", orderMode: "edges_in", cells: orderCells(cells, "edges_in") }];
     case "rows": {
       const ys = Array.from(new Set(cells.map((c) => c.y))).sort((a, b) => a - b);
-      return ys.map((y, idx) => ({
-        name: `Строка Y${y} (#${idx + 1})`,
-        orderMode: "x_asc" as OrderMode,
-        cells: orderCells(cells.filter((c) => c.y === y), "x_asc"),
+      return ys.map((y) => ({
+        name: `Ряд ${y}`,
+        orderMode: "rows_lr" as OrderMode,
+        cells: orderCells(cells.filter((c) => c.y === y), "rows_lr"),
       }));
     }
     case "cols": {
       const xs = Array.from(new Set(cells.map((c) => c.x))).sort((a, b) => a - b);
-      return xs.map((x, idx) => ({
-        name: `Колонка X${x} (#${idx + 1})`,
-        orderMode: "y_asc" as OrderMode,
-        cells: orderCells(cells.filter((c) => c.x === x), "y_asc"),
+      return xs.map((x) => ({
+        name: `Столбец ${x}`,
+        orderMode: "cols_tb" as OrderMode,
+        cells: orderCells(cells.filter((c) => c.x === x), "cols_tb"),
       }));
     }
   }

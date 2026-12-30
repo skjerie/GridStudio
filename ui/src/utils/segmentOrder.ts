@@ -10,7 +10,8 @@ import type {
   GroupBucketInput,
   OrderedStep,
   SelectionBounds,
-} from "./geometryOrder";
+} from "./geometryOrder.ts";
+import { cellToken } from "./multiElement.ts";
 
 export const SEGMENT_COLORS = [
   0x38bdf8,
@@ -120,17 +121,17 @@ export function toggleSegmentCenterMode(dir: SegmentDirection): SegmentDirection
 export function getSegmentDirectionLabel(dir: SegmentDirection): string {
   switch (dir) {
     case "lr":
-      return "L→R";
+      return "вправо";
     case "rl":
-      return "R→L";
+      return "влево";
     case "tb":
-      return "T→B";
+      return "вниз";
     case "bt":
-      return "B→T";
+      return "вверх";
     case "center_out":
-      return "←→ Out";
+      return "из центра";
     case "center_in":
-      return "→← In";
+      return "к центру";
   }
 }
 
@@ -147,9 +148,12 @@ export function orderSegmentCells(
   if (cells.length === 0) return { bounds, steps: [] };
 
   const copy = [...cells];
+  // In a filled block the light runs line after line. A truss, an arch or a slope is one line whatever its shape.
+  const rows = new Set(cells.map((c) => c.x)).size * 1.5 <= cells.length;
+  const cols = new Set(cells.map((c) => c.y)).size * 1.5 <= cells.length;
 
   if (direction === "lr") {
-    copy.sort((a, b) => a.x - b.x || a.y - b.y || a.headNo - b.headNo);
+    copy.sort((a, b) => (rows ? a.y - b.y : 0) || a.x - b.x || a.y - b.y || a.headNo - b.headNo);
     return {
       bounds,
       steps: copy.map((cell, i) => ({
@@ -162,7 +166,7 @@ export function orderSegmentCells(
   }
 
   if (direction === "rl") {
-    copy.sort((a, b) => b.x - a.x || a.y - b.y || a.headNo - b.headNo);
+    copy.sort((a, b) => (rows ? a.y - b.y : 0) || b.x - a.x || a.y - b.y || a.headNo - b.headNo);
     return {
       bounds,
       steps: copy.map((cell, i) => ({
@@ -175,7 +179,7 @@ export function orderSegmentCells(
   }
 
   if (direction === "tb") {
-    copy.sort((a, b) => a.y - b.y || a.x - b.x || a.headNo - b.headNo);
+    copy.sort((a, b) => (cols ? a.x - b.x : 0) || a.y - b.y || a.x - b.x || a.headNo - b.headNo);
     return {
       bounds,
       steps: copy.map((cell, i) => ({
@@ -188,7 +192,7 @@ export function orderSegmentCells(
   }
 
   if (direction === "bt") {
-    copy.sort((a, b) => b.y - a.y || a.x - b.x || a.headNo - b.headNo);
+    copy.sort((a, b) => (cols ? a.x - b.x : 0) || b.y - a.y || a.x - b.x || a.headNo - b.headNo);
     return {
       bounds,
       steps: copy.map((cell, i) => ({
@@ -673,38 +677,18 @@ export function remapSegmentsForCells(
   if (segments.length === 0) return segments;
   if (nextCells.length === 0) return [];
 
-  const prevByKey = new Map<string, GridCell>();
-  for (const c of prevCells) prevByKey.set(cellCoordKey(c), c);
-
-  const nextByCoord = new Map<string, GridCell>();
-  const nextByDmx = new Map<string, GridCell>();
-  const nextByHead = new Map<number, GridCell>();
-  for (const c of nextCells) {
-    nextByCoord.set(cellCoordKey(c), c);
-    if (c.dmx && !nextByDmx.has(c.dmx)) nextByDmx.set(c.dmx, c);
-    if (!nextByHead.has(c.headNo)) nextByHead.set(c.headNo, c);
-  }
+  // By head element, never by address: all elements of one fixture share the same DMX address.
+  const tokenAt = new Map(prevCells.map((c) => [cellCoordKey(c), cellToken(c)]));
+  const placeOf = new Map(nextCells.map((c) => [cellToken(c), cellCoordKey(c)]));
+  const nextKeys = new Set(nextCells.map(cellCoordKey));
 
   const out: SegmentDef[] = [];
   for (const seg of segments) {
-    const mappedKeys: string[] = [];
-    const seen = new Set<string>();
-    for (const oldKey of seg.cellKeys) {
-      const prevCell = prevByKey.get(oldKey);
-      let target: GridCell | undefined;
-      if (prevCell) {
-        if (prevCell.dmx) target = nextByDmx.get(prevCell.dmx);
-        if (!target) target = nextByHead.get(prevCell.headNo);
-      } else {
-        target = nextByCoord.get(oldKey);
-      }
-      if (!target) continue;
-      const newKey = cellCoordKey(target);
-      if (!seen.has(newKey)) {
-        seen.add(newKey);
-        mappedKeys.push(newKey);
-      }
-    }
+    const moved = seg.cellKeys.map((key) => {
+      const token = tokenAt.get(key);
+      return token ? placeOf.get(token) : nextKeys.has(key) ? key : undefined;
+    });
+    const mappedKeys = [...new Set(moved.filter((k): k is string => Boolean(k)))];
     if (mappedKeys.length > 0) {
       out.push({
         ...seg,
@@ -753,6 +737,7 @@ export function buildSubgroupFromSegment(
     groupNo: segment.groupId && segment.groupId > 0 ? segment.groupId : 0,
     orderMode: "selection",
     headNos: ordered.map((c) => c.headNo),
+    headTokens: ordered.map(cellToken),
     dmxKeys: ordered.map((c) => c.dmx),
     enabled: true,
   };
@@ -788,6 +773,7 @@ export function upsertSubgroupsFromSegments(
         ...prev,
         orderMode: "selection",
         headNos: candidate.headNos,
+        headTokens: candidate.headTokens,
         dmxKeys: candidate.dmxKeys,
         groupNo: candidate.groupNo || prev.groupNo,
       };

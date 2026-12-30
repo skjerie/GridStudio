@@ -1,5 +1,6 @@
 using System.IO;
 using System.Net;
+using System.Net.Http;
 using System.Net.NetworkInformation;
 using System.Net.Sockets;
 using System.Text;
@@ -16,6 +17,7 @@ public sealed class OscGroupService : IDisposable
     private readonly List<OscLogEntry> _logs = [];
     private long _seq;
     private readonly UdpClient _udp = new();
+    private readonly HttpClient _http = new() { Timeout = TimeSpan.FromSeconds(3) };
     private CancellationTokenSource? _batchCts;
     private bool _running;
 
@@ -73,10 +75,9 @@ public sealed class OscGroupService : IDisposable
 
     public async Task<(bool Ok, string Summary)> SelectHeadsAsync(OscSelectRequest req)
     {
-        if (req.HeadNos.Count == 0)
+        var tokens = ResolveTokens(req.HeadTokens, req.HeadNos);
+        if (tokens.Count == 0)
             return (false, "Нет голов для выделения.");
-        if (req.HeadNos.Any(h => h <= 0))
-            return (false, "В списке выделения есть некорректный Head No <= 0.");
 
         CancellationToken ct;
         lock (_logGate)
@@ -103,21 +104,11 @@ public sealed class OscGroupService : IDisposable
                 : Dns.GetHostAddresses(host).First(a => a.AddressFamily == AddressFamily.InterNetwork);
             var endPoint = new IPEndPoint(ip, port);
 
-            await DispatchCommandAsync(cfg.ClearCommand, useCrep, endPoint, target, cfg.Transport, false, ct);
-            if (cmdDelay > 0) await Task.Delay(cmdDelay, ct);
+            await SelectTokensAsync(
+                cfg, tokens, "1", label, req.MagicQUrl,
+                useCrep, endPoint, target, cmdDelay, false, ct);
 
-            foreach (var head in req.HeadNos)
-            {
-                ct.ThrowIfCancellationRequested();
-                var selCmd = cfg.SelectHeadTemplate
-                    .Replace("{head}", head.ToString())
-                    .Replace("{group}", "1")
-                    .Replace("{name}", label);
-                await DispatchCommandAsync(selCmd, useCrep, endPoint, target, cfg.Transport, false, ct);
-                if (cmdDelay > 0) await Task.Delay(cmdDelay, ct);
-            }
-
-            var msg = $"Выделено в MagicQ: {req.HeadNos.Count} гол. ({label}) → нажми REC в MagicQ";
+            var msg = $"Выделено в MagicQ: {tokens.Count} поз. ({label}) → нажми REC в MagicQ";
             AddLog("ok", cfg.Transport, target, msg);
             return (true, msg);
         }
@@ -162,7 +153,7 @@ public sealed class OscGroupService : IDisposable
         {
             await DispatchCommandAsync(cfg.ClearCommand, useCrep, endPoint, target, cfg.Transport, false, CancellationToken.None);
             await Task.Delay(delay);
-            await DispatchCommandAsync($"04,{groupNo},H", useCrep, endPoint, target, cfg.Transport, false, CancellationToken.None);
+            await DispatchCommandAsync($"04,{groupNo}H", useCrep, endPoint, target, cfg.Transport, false, CancellationToken.None);
             var msg = $"Выделена группа G{groupNo} ({safeLabel}) в MagicQ";
             AddLog("ok", cfg.Transport, target, msg);
             return (true, msg);
@@ -174,7 +165,8 @@ public sealed class OscGroupService : IDisposable
         }
     }
 
-    public async Task<(bool Ok, string Summary)> SelectMagicQGroupsAsync(OscConfig cfg, List<int> groupNos, string label)
+    public async Task<(bool Ok, string Summary)> SelectMagicQGroupsAsync(
+        OscConfig cfg, List<int> groupNos, string label, string? magicQUrl = null)
     {
         var ids = groupNos.Where(g => g > 0).Distinct().ToList();
         if (ids.Count == 0)
@@ -192,10 +184,17 @@ public sealed class OscGroupService : IDisposable
             await DispatchCommandAsync(cfg.ClearCommand, useCrep, endPoint, target, cfg.Transport, false, CancellationToken.None);
             await Task.Delay(delay);
 
-            foreach (var g in ids)
+            if (ids.Count == 1)
             {
-                await DispatchCommandAsync($"04,{g},H", useCrep, endPoint, target, cfg.Transport, false, CancellationToken.None);
-                await Task.Delay(delay);
+                await DispatchCommandAsync($"04,{ids[0]}H", useCrep, endPoint, target, cfg.Transport, false, CancellationToken.None);
+            }
+            else
+            {
+                // "04,<g>H" replaces the selection, so several groups go in one keypad line: GP31+23+34.
+                var expr = $"GP{string.Join("+", ids)}";
+                if (expr.Length > MaxRemoteExpr)
+                    return (false, $"Слишком много групп за один раз ({ids.Count}). Пульт принимает строку до {MaxRemoteExpr} знаков.");
+                await RemoteSelectAsync(RemoteBaseUrl(magicQUrl, endPoint), expr, false, CancellationToken.None);
             }
 
             var msg = $"Within Groups: {string.Join(" + ", ids.Select(id => $"G{id}"))} ({safeLabel})";
@@ -213,7 +212,9 @@ public sealed class OscGroupService : IDisposable
         OscConfig cfg,
         string action,
         List<int>? headNos = null,
-        string? label = null)
+        string? label = null,
+        List<string>? headTokens = null,
+        string? magicQUrl = null)
     {
         bool useCrep = cfg.Transport.Equals("crep_udp", StringComparison.OrdinalIgnoreCase);
         int cmdPort = useCrep ? cfg.CrepPort : cfg.OscPort;
@@ -229,22 +230,13 @@ public sealed class OscGroupService : IDisposable
             {
                 case "record_group":
                 {
-                    int count = 0;
-                    if (headNos is { Count: > 0 })
+                    var tokens = ResolveTokens(headTokens, headNos);
+                    int count = tokens.Count;
+                    if (count > 0)
                     {
-                        await DispatchCommandAsync(cfg.ClearCommand, useCrep, cmdEp, cmdTarget, cfg.Transport, false, CancellationToken.None);
-                        await Task.Delay(cmdDelay);
-                        foreach (var head in headNos)
-                        {
-                            if (head <= 0) continue;
-                            var selCmd = cfg.SelectHeadTemplate
-                                .Replace("{head}", head.ToString())
-                                .Replace("{group}", "1")
-                                .Replace("{name}", label ?? "group");
-                            await DispatchCommandAsync(selCmd, useCrep, cmdEp, cmdTarget, cfg.Transport, false, CancellationToken.None);
-                            count++;
-                            await Task.Delay(cmdDelay);
-                        }
+                        await SelectTokensAsync(
+                            cfg, tokens, "1", label ?? "group", magicQUrl,
+                            useCrep, cmdEp, cmdTarget, cmdDelay, false, CancellationToken.None);
                     }
 
                     await DispatchCommandAsync("/GRP", false, oscEp, oscTarget, "osc", false, CancellationToken.None);
@@ -266,6 +258,10 @@ public sealed class OscGroupService : IDisposable
                     await DispatchCommandAsync("/HGH", false, oscEp, oscTarget, "osc", false, CancellationToken.None);
                     AddLog("ok", "osc", oscTarget, "Отправлено /HGH (Highlight)");
                     return (true, "Отправлено /HGH (Highlight)");
+
+                case "deselect":
+                    await DispatchCommandAsync(cfg.ClearCommand, useCrep, cmdEp, cmdTarget, cfg.Transport, false, CancellationToken.None);
+                    return (true, "Выделение снято");
 
                 case "clear":
                     await DispatchCommandAsync(cfg.ClearCommand, useCrep, cmdEp, cmdTarget, cfg.Transport, false, CancellationToken.None);
@@ -451,23 +447,13 @@ public sealed class OscGroupService : IDisposable
             foreach (var sg in enabled)
             {
                 ct.ThrowIfCancellationRequested();
-                AddLog("info", cfg.Transport, target, $"=== Подгруппа '{sg.Name}' → G{sg.GroupNo} ({sg.HeadNos.Count} гол.) ===");
+                var tokens = ResolveTokens(sg.HeadTokens, sg.HeadNos);
+                AddLog("info", cfg.Transport, target, $"=== Подгруппа '{sg.Name}' → G{sg.GroupNo} ({tokens.Count} поз.) ===");
 
-                // 1. Clear selection
-                await DispatchCommandAsync(cfg.ClearCommand, useCrep, endPoint, target, cfg.Transport, req.DryRun, ct);
-                if (cmdDelay > 0) await Task.Delay(cmdDelay, ct);
-
-                // 2. Select heads in exact subgroup order
-                foreach (var head in sg.HeadNos)
-                {
-                    ct.ThrowIfCancellationRequested();
-                    var selCmd = cfg.SelectHeadTemplate
-                        .Replace("{head}", head.ToString())
-                        .Replace("{group}", sg.GroupNo.ToString())
-                        .Replace("{name}", sg.Name);
-                    await DispatchCommandAsync(selCmd, useCrep, endPoint, target, cfg.Transport, req.DryRun, ct);
-                    if (cmdDelay > 0) await Task.Delay(cmdDelay, ct);
-                }
+                // 1+2. Clear & select heads/elements in exact subgroup order
+                await SelectTokensAsync(
+                    cfg, tokens, sg.GroupNo.ToString(), sg.Name, req.MagicQUrl,
+                    useCrep, endPoint, target, cmdDelay, req.DryRun, ct);
 
                 // 3. Record group command
                 var recCmd = cfg.RecordGroupTemplate
@@ -497,6 +483,191 @@ public sealed class OscGroupService : IDisposable
         finally
         {
             lock (_logGate) _running = false;
+        }
+    }
+
+    private static List<string> ResolveTokens(List<string>? headTokens, List<int>? headNos)
+    {
+        var tokens = new List<string>();
+        if (headTokens is { Count: > 0 })
+        {
+            foreach (var raw in headTokens)
+            {
+                var t = raw?.Trim();
+                if (string.IsNullOrEmpty(t)) continue;
+                var dot = t.IndexOf('.');
+                if (dot > 0 &&
+                    int.TryParse(t[..dot], out var h) && h > 0 &&
+                    int.TryParse(t[(dot + 1)..], out var el) && el > 0)
+                {
+                    tokens.Add($"{h}.{el}");
+                }
+                else if (int.TryParse(t, out var hOnly) && hOnly > 0)
+                {
+                    tokens.Add(hOnly.ToString());
+                }
+            }
+        }
+        if (tokens.Count == 0 && headNos is { Count: > 0 })
+        {
+            foreach (var h in headNos)
+            {
+                if (h > 0) tokens.Add(h.ToString());
+            }
+        }
+        return tokens;
+    }
+
+    private static string BaseHeadOf(string token)
+    {
+        var dot = token.IndexOf('.');
+        return dot > 0 ? token[..dot] : token;
+    }
+
+    private async Task SelectBaseHeadsViaOscAsync(
+        OscConfig cfg,
+        List<string> heads,
+        string groupNo,
+        string label,
+        bool useCrep,
+        IPEndPoint endPoint,
+        string target,
+        int cmdDelay,
+        bool dryRun,
+        CancellationToken ct)
+    {
+        await DispatchCommandAsync(cfg.ClearCommand, useCrep, endPoint, target, cfg.Transport, dryRun, ct);
+        if (cmdDelay > 0) await Task.Delay(cmdDelay, ct);
+        foreach (var head in heads)
+        {
+            ct.ThrowIfCancellationRequested();
+            var selCmd = cfg.SelectHeadTemplate
+                .Replace("{head}", head)
+                .Replace("{group}", groupNo)
+                .Replace("{name}", label);
+            await DispatchCommandAsync(selCmd, useCrep, endPoint, target, cfg.Transport, dryRun, ct);
+            if (cmdDelay > 0) await Task.Delay(cmdDelay, ct);
+        }
+    }
+
+    private async Task SelectTokensAsync(
+        OscConfig cfg,
+        List<string> tokens,
+        string groupNo,
+        string label,
+        string? magicQUrl,
+        bool useCrep,
+        IPEndPoint endPoint,
+        string target,
+        int cmdDelay,
+        bool dryRun,
+        CancellationToken ct)
+    {
+        if (tokens.Count == 0) return;
+
+        bool hasElements = tokens.Any(t => t.Contains('.'));
+        if (!hasElements)
+        {
+            await SelectBaseHeadsViaOscAsync(cfg, tokens, groupNo, label, useCrep, endPoint, target, cmdDelay, dryRun, ct);
+            return;
+        }
+
+        // Checked before anything is sent: a wrong selection on the console is worse than none.
+        var plan = PlanElementSelection(tokens)
+            ?? throw new InvalidOperationException(
+                "У приборов выбраны разные секции. MagicQ удалённо берёт только одинаковые у всех.");
+        var baseUrl = RemoteBaseUrl(magicQUrl, endPoint);
+        await SelectBaseHeadsViaOscAsync(cfg, plan.Heads, groupNo, label, useCrep, endPoint, target, cmdDelay, dryRun, ct);
+        await Task.Delay(Math.Max(cmdDelay, 40), ct);
+        try
+        {
+            await RemoteSelectAsync(baseUrl, plan.MaskExpr, dryRun, ct);
+        }
+        catch (Exception ex) when (ex is not OperationCanceledException)
+        {
+            throw new InvalidOperationException(
+                $"Секции не выбраны, приборы выделены целиком: веб-страница пульта не ответила ({ex.Message}).", ex);
+        }
+        if (cmdDelay > 0) await Task.Delay(cmdDelay, ct);
+    }
+
+    // The web remote cuts longer lines off.
+    private const int MaxRemoteExpr = 150;
+
+    public sealed record ElementPlan(List<string> Heads, string MaskExpr);
+
+    /// <summary>
+    /// Sections are one mask for the whole selection: pick the heads in order, then add the last one again together with
+    /// the mask, "+102.3>5@@". Only this form was seen to work on a console: without "@@" the mask is ignored, and
+    /// without "+" it does not reach the first head. Heads without sections are not affected by the mask.
+    /// Null when heads need different sections or the line would be too long.
+    /// </summary>
+    public static ElementPlan? PlanElementSelection(IReadOnlyList<string> tokens)
+    {
+        var heads = new List<string>();
+        var elements = new Dictionary<string, SortedSet<int>>();
+        foreach (var t in tokens)
+        {
+            var head = BaseHeadOf(t);
+            if (!heads.Contains(head)) heads.Add(head);
+            if (head.Length == t.Length) continue;
+            if (!int.TryParse(t[(head.Length + 1)..], out var el) || el <= 0) return null;
+            if (!elements.TryGetValue(head, out var set)) elements[head] = set = [];
+            set.Add(el);
+        }
+        if (elements.Count == 0) return null;
+        var mask = elements.Values.First();
+        if (elements.Values.Any(s => !s.SetEquals(mask))) return null;
+
+        var runs = new List<string>();
+        int from = 0, to = 0;
+        foreach (var el in mask.Append(int.MaxValue))
+        {
+            if (from > 0 && el == to + 1) { to = el; continue; }
+            if (from > 0) runs.Add(from == to ? $"{from}" : $"{from}>{to}");
+            from = to = el;
+        }
+        var expr = $"+{heads[^1]}." + string.Join($"+{heads[^1]}.", runs) + "@@";
+        return expr.Length > MaxRemoteExpr ? null : new ElementPlan(heads, expr);
+    }
+
+    private static string RemoteBaseUrl(string? magicQUrl, IPEndPoint endPoint) =>
+        string.IsNullOrWhiteSpace(magicQUrl)
+            ? $"http://{endPoint.Address}:8080"
+            : MagicQPatchService.NormalizeBaseUrl(magicQUrl);
+
+    private Task RemoteSelectAsync(string baseUrl, string expr, bool dryRun, CancellationToken ct) =>
+        RemoteGetAsync(baseUrl, $"ans={Uri.EscapeDataString(expr)}", expr, dryRun, ct);
+
+    private async Task RemoteGetAsync(string baseUrl, string query, string display, bool dryRun, CancellationToken ct)
+    {
+        if (!dryRun)
+        {
+            using var resp = await MagicQPatchService.OneAtATimeAsync(
+                () => _http.GetAsync($"{baseUrl}/remote.html?{query}", ct), ct);
+            resp.EnsureSuccessStatusCode();
+        }
+        AddLog("cmd", "http", baseUrl, $"{(dryRun ? "[DRY] " : "")}Web remote {display}");
+    }
+
+    /// <summary>Asks the console to take gridXXXX.csv from its show folder right away (CREP 93).</summary>
+    public async Task<(bool Ok, string Summary)> LoadGridAsync(OscConfig cfg, int gridId, int cellCount)
+    {
+        bool useCrep = cfg.Transport.Equals("crep_udp", StringComparison.OrdinalIgnoreCase);
+        var ep = ResolveEndPoint(cfg, useCrep ? cfg.CrepPort : cfg.OscPort);
+        var target = ep.ToString();
+        try
+        {
+            await DispatchCommandAsync($"93,{gridId}H", useCrep, ep, target, cfg.Transport, false, CancellationToken.None);
+            var where = gridId > 100 ? $"группу G{gridId - 100}" : $"сетку {gridId}";
+            var msg = $"Отправлено в {where}: {cellCount} поз.";
+            AddLog("ok", cfg.Transport, target, msg);
+            return (true, msg);
+        }
+        catch (Exception ex)
+        {
+            AddLog("error", cfg.Transport, target, $"Сетка не отправлена: {ex.Message}");
+            return (false, $"Сетка не отправлена: {ex.Message}");
         }
     }
 
@@ -537,6 +708,7 @@ public sealed class OscGroupService : IDisposable
 
         if (!dryRun)
         {
+            ShowWatch.Commanded();
             await _udp.SendAsync(bytes, bytes.Length, endPoint);
         }
         ct.ThrowIfCancellationRequested();
@@ -591,5 +763,6 @@ public sealed class OscGroupService : IDisposable
         Stop();
         _batchCts?.Dispose();
         _udp.Dispose();
+        _http.Dispose();
     }
 }

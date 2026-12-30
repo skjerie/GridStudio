@@ -92,9 +92,15 @@ export function isSymmetricalOrderMode(mode: OrderMode): boolean {
   );
 }
 
+/** A straight front crossing the grid: whole columns or rows light at once. */
+function isFrontMode(mode: OrderMode): boolean {
+  return mode === "x_asc" || mode === "x_desc" || mode === "y_asc" || mode === "y_desc";
+}
+
 export function isWaveBadgeMode(mode: OrderMode): boolean {
   return (
     isSymmetricalOrderMode(mode) ||
+    isFrontMode(mode) ||
     mode === "diag_tl_br" ||
     mode === "diag_tr_bl" ||
     mode === "diag_bl_tr" ||
@@ -223,7 +229,9 @@ export function computeSelectionGeometry(cells: GridCell[]): SelectionGeometry {
       dy,
       distX,
       distY,
-      distRadial: Math.hypot(dx, dy),
+      // dx, dy are multiples of 0.5, so dx*dx+dy*dy is exact; sqrt of equal sums is bit-identical.
+      // (Math.hypot rounds differently for equal radii such as (1,12) and (8,9).)
+      distRadial: Math.sqrt(dx * dx + dy * dy),
       distTopCenter: distX + (cell.y - minY),
       distBox: Math.max(distX, distY),
       distDiamond: distX + distY,
@@ -286,6 +294,36 @@ function assignWaveRanks(
   });
 }
 
+/**
+ * Splits cells into odd / even by position ALONG the dominant axis (1st, 3rd, 5th column vs
+ * 2nd, 4th, 6th), not by index in the flattened list. Otherwise on a 2D grid the result depends on
+ * how many cells sit in each column (6x4 picked whole rows, 5x5 a checkerboard).
+ * Single rows and columns behave as before: [1,3,5] then [2,4,6].
+ */
+export function splitOddEven(cells: GridCell[]): { odds: GridCell[]; evens: GridCell[] } {
+  if (cells.length === 0) return { odds: [], evens: [] };
+  let minX = Infinity, maxX = -Infinity, minY = Infinity, maxY = -Infinity;
+  for (const c of cells) {
+    if (c.x < minX) minX = c.x;
+    if (c.x > maxX) maxX = c.x;
+    if (c.y < minY) minY = c.y;
+    if (c.y > maxY) maxY = c.y;
+  }
+  const horizontalDominant = maxX - minX >= maxY - minY;
+  const line = (c: GridCell) => (horizontalDominant ? c.x : c.y);
+  const sorted = [...cells].sort((a, b) =>
+    horizontalDominant
+      ? a.x - b.x || a.y - b.y || a.headNo - b.headNo
+      : a.y - b.y || a.x - b.x || a.headNo - b.headNo,
+  );
+  const rank = new Map<number, number>();
+  for (const c of sorted) if (!rank.has(line(c))) rank.set(line(c), rank.size);
+  return {
+    odds: sorted.filter((c) => rank.get(line(c))! % 2 === 0),
+    evens: sorted.filter((c) => rank.get(line(c))! % 2 === 1),
+  };
+}
+
 export function computeGeometricOrder(
   cells: GridCell[],
   mode: OrderMode,
@@ -307,21 +345,39 @@ export function computeGeometricOrder(
       return assignWaveRanks(copy, () => 0, false);
     }
 
-    case "x_asc":
-      copy.sort((a, b) => a.cell.x - b.cell.x || a.cell.y - b.cell.y || a.cell.headNo - b.cell.headNo);
-      return assignWaveRanks(copy, () => 0, false);
-
-    case "x_desc":
-      copy.sort((a, b) => b.cell.x - a.cell.x || a.cell.y - b.cell.y || a.cell.headNo - b.cell.headNo);
-      return assignWaveRanks(copy, () => 0, false);
-
-    case "y_asc":
+    // Line after line, the way text is read.
+    case "rows_lr":
       copy.sort((a, b) => a.cell.y - b.cell.y || a.cell.x - b.cell.x || a.cell.headNo - b.cell.headNo);
       return assignWaveRanks(copy, () => 0, false);
 
+    case "rows_rl":
+      copy.sort((a, b) => a.cell.y - b.cell.y || b.cell.x - a.cell.x || a.cell.headNo - b.cell.headNo);
+      return assignWaveRanks(copy, () => 0, false);
+
+    case "cols_tb":
+      copy.sort((a, b) => a.cell.x - b.cell.x || a.cell.y - b.cell.y || a.cell.headNo - b.cell.headNo);
+      return assignWaveRanks(copy, () => 0, false);
+
+    case "cols_bt":
+      copy.sort((a, b) => a.cell.x - b.cell.x || b.cell.y - a.cell.y || a.cell.headNo - b.cell.headNo);
+      return assignWaveRanks(copy, () => 0, false);
+
+    // A front that moves across: everything it meets at once shares a number.
+    case "x_asc":
+      copy.sort((a, b) => a.cell.x - b.cell.x || a.cell.y - b.cell.y || a.cell.headNo - b.cell.headNo);
+      return assignWaveRanks(copy, (m) => m.cell.x, true);
+
+    case "x_desc":
+      copy.sort((a, b) => b.cell.x - a.cell.x || a.cell.y - b.cell.y || a.cell.headNo - b.cell.headNo);
+      return assignWaveRanks(copy, (m) => m.cell.x, true);
+
+    case "y_asc":
+      copy.sort((a, b) => a.cell.y - b.cell.y || a.cell.x - b.cell.x || a.cell.headNo - b.cell.headNo);
+      return assignWaveRanks(copy, (m) => m.cell.y, true);
+
     case "y_desc":
       copy.sort((a, b) => b.cell.y - a.cell.y || a.cell.x - b.cell.x || a.cell.headNo - b.cell.headNo);
-      return assignWaveRanks(copy, () => 0, false);
+      return assignWaveRanks(copy, (m) => m.cell.y, true);
 
     case "center_out_portal":
       copy.sort(
@@ -434,15 +490,10 @@ export function computeGeometricOrder(
       return assignWaveRanks(copy, (m) => m.distRadial, true);
 
     case "odd_even": {
-      const horizontalDominant = bounds.maxX - bounds.minX >= bounds.maxY - bounds.minY;
-      copy.sort((a, b) =>
-        horizontalDominant
-          ? a.cell.x - b.cell.x || a.cell.y - b.cell.y || a.cell.headNo - b.cell.headNo
-          : a.cell.y - b.cell.y || a.cell.x - b.cell.x || a.cell.headNo - b.cell.headNo,
-      );
-      const odds = copy.filter((_, idx) => idx % 2 === 0);
-      const evens = copy.filter((_, idx) => idx % 2 === 1);
-      return assignWaveRanks([...odds, ...evens], () => 0, false);
+      const { odds, evens } = splitOddEven(copy.map((m) => m.cell));
+      const byKey = new Map(copy.map((m) => [m.key, m]));
+      const ordered = [...odds, ...evens].map((c) => byKey.get(makeKey(c))!);
+      return assignWaveRanks(ordered, () => 0, false);
     }
 
     case "snake_x": {
@@ -671,6 +722,7 @@ export function computeVisualFlowArrows(
 
   // Diagonal wavefronts: point from each cell to the closest cell in the next wave
   if (
+    isFrontMode(mode) ||
     mode === "diag_tl_br" ||
     mode === "diag_tr_bl" ||
     mode === "diag_bl_tr" ||
@@ -734,6 +786,9 @@ export function computeVisualFlowArrows(
     for (let i = 0; i < steps.length - 1; i++) {
       const from = steps[i].cell;
       const to = steps[i + 1].cell;
+      // Lines are read one by one; an arrow back to the start of the next line only adds noise.
+      if (mode.startsWith("rows_") && to.y !== from.y) continue;
+      if (mode.startsWith("cols_") && to.x !== from.x) continue;
       if (Math.hypot(to.x - from.x, to.y - from.y) <= maxDist) {
         arrows.push({ from, to, wing: "main" });
       }
@@ -852,83 +907,62 @@ export function computeGroupedGeometricOrders(
   return { buckets, combined };
 }
 
+const ORDER_LABELS: Record<OrderMode, string> = {
+  selection: "Как выделил",
+  rows_lr: "Слева направо",
+  rows_rl: "Справа налево",
+  cols_tb: "Сверху вниз",
+  cols_bt: "Снизу вверх",
+  x_asc: "Волна вправо",
+  x_desc: "Волна влево",
+  y_asc: "Волна вниз",
+  y_desc: "Волна вверх",
+  center_out_portal: "Портал, из центра",
+  center_in_portal: "Портал, к центру",
+  center_out: "Из центра",
+  edges_in: "К центру",
+  center_out_x: "Из центра вбок",
+  center_in_x: "С боков к центру",
+  center_out_y: "Из центра вверх и вниз",
+  center_in_y: "Сверху и снизу к центру",
+  radial_out: "Кругами наружу",
+  radial_in: "Кругами внутрь",
+  odd_even: "Через один",
+  snake_x: "Змейка рядами",
+  snake_y: "Змейка столбцами",
+  clock_cw: "По часовой",
+  clock_ccw: "Против часовой",
+  spiral_out: "Спираль наружу",
+  spiral_in: "Спираль внутрь",
+  diag_tl_br: "Диагональ вправо вниз",
+  diag_tr_bl: "Диагональ влево вниз",
+  diag_bl_tr: "Диагональ вправо вверх",
+  diag_br_tl: "Диагональ влево вверх",
+  box_out: "Рамки наружу",
+  box_in: "Рамки внутрь",
+  diamond_out: "Ромбом наружу",
+  diamond_in: "Ромбом внутрь",
+  v_wave_down: "Клин вниз",
+  v_wave_up: "Клин вверх",
+  checkerboard: "Шахматы",
+  cross_x: "Крест",
+  random_geo: "Случайно",
+};
+
 export function getOrderModeLabel(mode: OrderMode): string {
-  switch (mode) {
-    case "selection":
-      return "Ручной порядок";
-    case "x_asc":
-      return "L → R (X↑)";
-    case "x_desc":
-      return "R → L (X↓)";
-    case "y_asc":
-      return "T → B (Y↑)";
-    case "y_desc":
-      return "B → T (Y↓)";
-    case "center_out_portal":
-      return "Центр → Края (От верха)";
-    case "center_in_portal":
-      return "Края → Центр (К верху)";
-    case "center_out":
-      return "Центр → Края (2D)";
-    case "center_out_x":
-      return "Центр → Края (X)";
-    case "center_out_y":
-      return "Центр → Края (Y)";
-    case "edges_in":
-      return "Края → Центр (2D)";
-    case "center_in_x":
-      return "Края → Центр (X)";
-    case "center_in_y":
-      return "Края → Центр (Y)";
-    case "radial_out":
-      return "◎ Круг (Из центра)";
-    case "radial_in":
-      return "◎ Круг (К центру)";
-    case "odd_even":
-      return "Чёт / Нечёт";
-    case "snake_x":
-      return "Змейка (строки)";
-    case "snake_y":
-      return "Змейка (столбцы)";
-    case "clock_cw":
-      return "↻ По часовой";
-    case "clock_ccw":
-      return "↺ Против часовой";
-    case "spiral_out":
-      return "🌀 Спираль (Из центра)";
-    case "spiral_in":
-      return "🌀 Спираль (К центру)";
-    case "diag_tl_br":
-      return "↘ Диагональ ↖↘";
-    case "diag_tr_bl":
-      return "↙ Диагональ ↗↙";
-    case "diag_bl_tr":
-      return "↗ Диагональ ↙↗";
-    case "diag_br_tl":
-      return "↖ Диагональ ↘↖";
-    case "box_out":
-      return "□ Рамка (Из центра)";
-    case "box_in":
-      return "□ Рамка (К центру)";
-    case "diamond_out":
-      return "◇ Ромб (Из центра)";
-    case "diamond_in":
-      return "◇ Ромб (К центру)";
-    case "v_wave_down":
-      return "▽ V-волна (Вниз)";
-    case "v_wave_up":
-      return "△ V-волна (Вверх)";
-    case "checkerboard":
-      return "▦ Шахматы";
-    case "cross_x":
-      return "✕ X-крест";
-    case "random_geo":
-      return "🎲 Случайный";
-  }
+  return ORDER_LABELS[mode];
 }
 
 export function flipOrderMode(mode: OrderMode): OrderMode {
   switch (mode) {
+    case "rows_lr":
+      return "rows_rl";
+    case "rows_rl":
+      return "rows_lr";
+    case "cols_tb":
+      return "cols_bt";
+    case "cols_bt":
+      return "cols_tb";
     case "x_asc":
       return "x_desc";
     case "x_desc":

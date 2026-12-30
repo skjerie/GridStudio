@@ -81,8 +81,9 @@ export const IconDesktop: React.FC<IconProps> = ({ size = 14, className }) => (
 
 export const IconSettings: React.FC<IconProps> = ({ size = 14, className }) => (
   <svg {...baseProps(size, className)}>
-    <circle cx="8" cy="8" r="2.25" />
-    <path d="M8 2v1.4M8 12.6V14M2 8h1.4M12.6 8H14M3.76 3.76l1 1M11.24 11.24l1 1M12.24 3.76l-1 1M4.76 11.24l-1 1" />
+    <path d="M2 4.5h6M12.5 4.5H14M2 11.5h1.5M8 11.5h6" />
+    <circle cx="10.2" cy="4.5" r="2" />
+    <circle cx="5.7" cy="11.5" r="2" />
   </svg>
 );
 
@@ -245,5 +246,59 @@ export const IconWifi: React.FC<IconProps> = ({ size = 14, className }) => (
     <path d="M2 6a8.5 8.5 0 0 1 12 0" />
     <path d="M4.5 8.8a5 5 0 0 1 7 0" />
     <circle cx="8" cy="12" r="1" fill="currentColor" stroke="none" />
+  </svg>
+);
+
+export const IconPlay: React.FC<IconProps> = ({ size = 12, className }) => (
+  <svg className={`ui-ico ${className ?? ""}`} width={size} height={size} viewBox="0 0 24 24" fill="currentColor" aria-hidden="true">
+    <path d="M7 4.5v15a1 1 0 0 0 1.5.86l12-7.5a1 1 0 0 0 0-1.72l-12-7.5A1 1 0 0 0 7 4.5z" />
+  </svg>
+);
+
+export const IconUndo: React.FC<IconProps> = ({ size = 15, className }) => (
+  <svg {...baseProps(size, className)}>
+    <path d="M5.5 3 2.5 6l3 3" />
+    <path d="M2.5 6h6.5a4 4 0 0 1 0 8H6" />
+  </svg>
+);
+
+export const IconRedo: React.FC<IconProps> = ({ size = 15, className }) => (
+  <svg {...baseProps(size, className)}>
+    <path d="m10.5 3 3 3-3 3" />
+    <path d="M13.5 6H7a4 4 0 0 0 0 8h3" />
+  </svg>
+);
+
+export const IconPointer: React.FC<IconProps> = ({ size = 16, className }) => (
+  <svg {...baseProps(size, className)}>
+    <path d="m3.5 2.5 9 4.6-4 1.3-1.6 4.1z" />
+  </svg>
+);
+
+export const IconLock: React.FC<IconProps> = ({ size = 16, className }) => (
+  <svg {...baseProps(size, className)}>
+    <rect x="3.5" y="7" width="9" height="6.5" rx="1.5" />
+    <path d="M5.5 7V5a2.5 2.5 0 0 1 5 0v2" />
+  </svg>
+);
+
+export const IconBulb: React.FC<IconProps> = ({ size = 16, className }) => (
+  <svg {...baseProps(size, className)}>
+    <path d="M5.8 10.5a4 4 0 1 1 4.4 0v1.2H5.8z" />
+    <path d="M6.5 14h3" />
+  </svg>
+);
+
+export const IconFixture: React.FC<IconProps> = ({ size = 16, className }) => (
+  <svg {...baseProps(size, className)}>
+    <rect x="1.5" y="5.5" width="13" height="5" rx="1.5" />
+  </svg>
+);
+
+export const IconElement: React.FC<IconProps> = ({ size = 16, className }) => (
+  <svg {...baseProps(size, className)}>
+    <rect x="1.5" y="5.5" width="13" height="5" rx="1.5" />
+    <path d="M5.8 5.5v5M10.2 5.5v5" />
+    <rect x="5.8" y="5.5" width="4.4" height="5" fill="currentColor" stroke="none" />
   </svg>
 );

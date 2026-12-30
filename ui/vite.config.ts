@@ -6,7 +6,9 @@ export default defineConfig({
   server: {
     port: 5173,
     proxy: {
-      "/api": "http://127.0.0.1:8790",
+      // The same variable moves the program itself, so the UI can be worked on against a second copy.
+      // Host stays as the browser sent it: the program turns away requests whose Origin is another site.
+      "/api": { target: `http://127.0.0.1:${process.env.GRIDSTUDIO_PORT ?? 8790}`, changeOrigin: false },
     },
   },
 });

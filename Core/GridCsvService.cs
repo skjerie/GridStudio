@@ -92,6 +92,21 @@ public static class GridCsvService
         };
     }
 
+    /// <summary>Cells of one subgroup. When the subgroup lists elements ("12.3"), only those elements are taken.</summary>
+    public static List<GridCell> CellsOfSubgroup(IEnumerable<GridCell> cells, SubgroupDef sg)
+    {
+        if (sg.HeadTokens.Count == 0)
+        {
+            var heads = sg.HeadNos.ToHashSet();
+            return cells.Where(c => heads.Contains(c.HeadNo)).ToList();
+        }
+        var tokens = sg.HeadTokens.ToHashSet(StringComparer.Ordinal);
+        return cells
+            .Where(c => tokens.Contains(c.FormatCsvToken()) ||
+                        tokens.Contains(c.HeadNo.ToString(CultureInfo.InvariantCulture)))
+            .ToList();
+    }
+
     public static CsvExportResult ExportGridCsv(
         string fullPath,
         int width,

@@ -5,14 +5,14 @@
         Title="MagicQ Grid Studio"
         Width="1360" Height="860"
         MinWidth="960" MinHeight="620"
-        Background="#0B0D10"
+        Background="#191B1E"
         WindowStartupLocation="CenterScreen">
-    <Grid Background="#0B0D10">
-        <wv2:WebView2 x:Name="WebView" DefaultBackgroundColor="#0B0D10" Visibility="Collapsed"/>
-        <Border x:Name="Boot" Background="#0B0D10" Panel.ZIndex="2">
+    <Grid Background="#191B1E">
+        <wv2:WebView2 x:Name="WebView" DefaultBackgroundColor="#191B1E" Visibility="Collapsed"/>
+        <Border x:Name="Boot" Background="#191B1E" Panel.ZIndex="2">
             <StackPanel VerticalAlignment="Center" HorizontalAlignment="Center" Margin="24">
-                <TextBlock Text="MagicQ Grid Studio" FontSize="26" FontWeight="Bold" Foreground="#F3EFE6" HorizontalAlignment="Center"/>
-                <TextBlock x:Name="BootStatus" Text="Запускаю ядро и локальный API…" Margin="0,12,0,0" Foreground="#9B968C"
+                <TextBlock Text="MagicQ Grid Studio" FontSize="26" FontWeight="Bold" Foreground="#E4E8EA" HorizontalAlignment="Center"/>
+                <TextBlock x:Name="BootStatus" Text="Запускаю ядро и локальный API…" Margin="0,12,0,0" Foreground="#949BA3"
                            HorizontalAlignment="Center" TextAlignment="Center" TextWrapping="Wrap" MaxWidth="560"/>
             </StackPanel>
         </Border>

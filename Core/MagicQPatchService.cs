@@ -7,36 +7,109 @@ using System.Text.RegularExpressions;
 namespace GridStudioWin;
 
 /// <summary>
-/// Fetches live patch heads from MagicQ Web UI (/patch.html?2=Heads) and reads
-/// occupied Group IDs from .sbk/.shw show files for slot overwrite protection.
+/// Reads the patch, groups, palettes, plan and levels from the MagicQ web pages (:8080).
+/// Show files are never opened: everything about the show comes from the running console.
 /// </summary>
 public static partial class MagicQPatchService
 {
     private static readonly HttpClient Http = new() { Timeout = TimeSpan.FromSeconds(5) };
 
-    [GeneratedRegex(@"<TR><TD>([^<]*)<TD>([^<]*)<TD>([^<]*)<TD>([^<]*)<TD>([^<]*)", RegexOptions.IgnoreCase)]
-    private static partial Regex PatchRowRegex();
+    [GeneratedRegex(@"<TD>\s*Show\s*</TD>\s*<TD>([^<]*)<", RegexOptions.IgnoreCase)]
+    private static partial Regex ShowNameRegex();
+    [GeneratedRegex(@"^generic vdim\s+(\d+)\s*ele", RegexOptions.IgnoreCase)]
+    private static partial Regex VirtualDimmerRegex();
 
     [GeneratedRegex(@"^\d+-\d+$")]
     private static partial Regex DmxRegex();
 
-    [GeneratedRegex(@"^G,([0-9a-fA-F]+),""([^""]*)"",([0-9a-fA-F]+),(.*)$")]
-    private static partial Regex ShowGroupRegex();
-
-    [GeneratedRegex(@"^P,([0-9a-fA-F]+),""[^""]*"",""([^""]*)"",""([^""]*)"",""([^""]*)""")]
-    private static partial Regex ShowHeadTypeRegex();
-
-    [GeneratedRegex(@"^L,([0-9a-fA-F]+),""([^""]*)"",([0-9a-fA-F]+),([0-9a-fA-F]+),0,[^,]+,[^,]+,[^,]+,[^,]+,([0-9a-fA-F]+),")]
-    private static partial Regex ShowChannelZeroRegex();
-
     [GeneratedRegex(@"<TD>\s*G(\d+)(?:\s+([^<]*))?", RegexOptions.IgnoreCase)]
     private static partial Regex HtmlGroupCellRegex();
 
-    [GeneratedRegex(@"^L,([0-9a-fA-F]+),""([^""]*)"",([0-9a-fA-F]+),[^,]+,[^,]+,[^,]+,[^,]+,[^,]+,[^,]+,([0-9a-fA-F]+),")]
-    private static partial Regex ShowDimmerChannelRegex();
-
-    [GeneratedRegex(@"^(\d+)(?:\.(\d+))?(?:\s+(.+?))?\s+(\d+)%?$")]
+    [GeneratedRegex(@"^(\d+)(?:\+?v)?(?:\.(\d+))?(?:\s+(.+?))?\s+(\d+)%?$")]
     private static partial Regex PlanCellRegex();
+
+    // Plain plan cells such as "131", "131.3" or "101.7 Bar" - no trailing intensity.
+    [GeneratedRegex(@"^(\d+)(?:\+?v)?(?:\.(\d+))?(?:\s+(.+))?$")]
+    private static partial Regex PlanCellLooseRegex();
+
+    // Patch "Hd no": "101" (plain) or "101+v" (head with its own virtual dimmer).
+    // A bare "101v" row is the separate virtual-dimmer head and is not a fixture.
+    [GeneratedRegex(@"^(\d+)(?:\+v)?$", RegexOptions.IgnoreCase)]
+    private static partial Regex PatchHeadNoRegex();
+
+    // The soft button of the view that is open right now is painted blue.
+    [GeneratedRegex(@"<INPUT[^>]*name=""(\d+)""[^>]*style=""background-color:blue""", RegexOptions.IgnoreCase)]
+    private static partial Regex ActiveViewRegex();
+
+    /// <summary>Number of the view that is open on a MagicQ web page (0 when unknown).</summary>
+    public static int ActiveViewOf(string html)
+    {
+        var m = ActiveViewRegex().Match(html);
+        return m.Success && int.TryParse(m.Groups[1].Value, NumberStyles.Integer, CultureInfo.InvariantCulture, out int n) ? n : 0;
+    }
+
+    /// <summary>The console's web server is small and shares a process with the show: one request at a time.</summary>
+    private static readonly SemaphoreSlim WebGate = new(1, 1);
+
+    internal static async Task<T> OneAtATimeAsync<T>(Func<Task<T>> request, CancellationToken ct)
+    {
+        await WebGate.WaitAsync(ct);
+        try { return await request(); }
+        finally { WebGate.Release(); }
+    }
+
+    private static Task<string> GetPageAsync(string url, CancellationToken ct) => OneAtATimeAsync(async () =>
+    {
+        try
+        {
+            return await ReadPageAsync(url, ct);
+        }
+        catch (HttpRequestException) when (!url.Contains('?'))
+        {
+            // A dropped connection. A page without a query only shows things, so asking again is safe.
+            await Task.Delay(150, ct);
+            return await ReadPageAsync(url, ct);
+        }
+    }, ct);
+
+    private static async Task<string> ReadPageAsync(string url, CancellationToken ct)
+    {
+        using var resp = await Http.GetAsync(url, ct);
+        if (!resp.IsSuccessStatusCode)
+        {
+            throw new InvalidOperationException(
+                $"MagicQ {new Uri(url).AbsolutePath} вернул HTTP {(int)resp.StatusCode} ({resp.ReasonPhrase}).");
+        }
+        return await resp.Content.ReadAsStringAsync(ct);
+    }
+
+    public static bool TryParseHeadNo(string? text, out int headNo)
+    {
+        headNo = 0;
+        var m = PatchHeadNoRegex().Match((text ?? "").Trim());
+        return m.Success &&
+               int.TryParse(m.Groups[1].Value, NumberStyles.Integer, CultureInfo.InvariantCulture, out headNo) &&
+               headNo > 0;
+    }
+
+    /// <summary>Parses one plan cell. Intensity is optional; element is 0 for a whole head.</summary>
+    public static bool TryParsePlanCell(string cellText, out int headNo, out int elemNo, out string name, out int? pct)
+    {
+        headNo = 0; elemNo = 0; name = ""; pct = null;
+        var text = (cellText ?? "").Trim();
+        var m = PlanCellRegex().Match(text);
+        bool strict = m.Success;
+        if (!strict) m = PlanCellLooseRegex().Match(text);
+        if (!m.Success) return false;
+        if (!int.TryParse(m.Groups[1].Value, NumberStyles.Integer, CultureInfo.InvariantCulture, out headNo) || headNo <= 0)
+            return false;
+        if (m.Groups[2].Success)
+            int.TryParse(m.Groups[2].Value, NumberStyles.Integer, CultureInfo.InvariantCulture, out elemNo);
+        name = m.Groups[3].Success ? m.Groups[3].Value.Trim() : "";
+        if (strict && int.TryParse(m.Groups[4].Value, NumberStyles.Integer, CultureInfo.InvariantCulture, out int v))
+            pct = Math.Clamp(v, 0, 100);
+        return true;
+    }
 
     public static string NormalizeBaseUrl(string? baseUrl)
     {
@@ -49,27 +122,26 @@ public static partial class MagicQPatchService
         return url;
     }
 
-    private static string AbsChanToDmx(int absChan)
-    {
-        int uni = (absChan - 1) / 512 + 1;
-        int ch = (absChan - 1) % 512 + 1;
-        return $"{uni}-{ch:D3}";
-    }
-
-    public static async Task<List<PatchHead>> FetchLivePatchAsync(string baseUrl, CancellationToken ct = default)
+    /// <param name="passive">
+    /// Background refresh: only look. Returns null when the Patch window shows another view,
+    /// because switching it back would move the console under the operator's hands.
+    /// </param>
+    public static async Task<List<PatchHead>?> FetchLivePatchAsync(
+        string baseUrl,
+        bool passive = false,
+        CancellationToken ct = default)
     {
         baseUrl = NormalizeBaseUrl(baseUrl);
 
         string html;
         try
         {
-            using var resp = await Http.GetAsync($"{baseUrl}/patch.html?2=Heads", ct);
-            if (!resp.IsSuccessStatusCode)
-            {
-                throw new InvalidOperationException(
-                    $"MagicQ Web UI вернул HTTP {(int)resp.StatusCode} ({resp.ReasonPhrase}). Проверь, что в Setup → Network включён Web Server и снят Demo-лок.");
-            }
-            html = await resp.Content.ReadAsStringAsync(ct);
+            // "?2=Heads" presses a soft button on the console, so look first and press only when needed.
+            html = await GetPageAsync($"{baseUrl}/patch.html", ct);
+            bool headsOpen = ActiveViewOf(html) == 2;
+            if (!headsOpen && passive) return null;
+            if (!headsOpen)
+                html = await GetPageAsync($"{baseUrl}/patch.html?2=Heads", ct);
         }
         catch (HttpRequestException ex)
         {
@@ -84,27 +156,7 @@ public static partial class MagicQPatchService
                 ex);
         }
 
-        var heads = new List<PatchHead>();
-        foreach (Match m in PatchRowRegex().Matches(html))
-        {
-            var typ = WebUtility.HtmlDecode(m.Groups[1].Value).Trim();
-            var dmx = WebUtility.HtmlDecode(m.Groups[2].Value).Trim();
-            var hdStr = WebUtility.HtmlDecode(m.Groups[3].Value).Trim();
-            var name = WebUtility.HtmlDecode(m.Groups[5].Value).Trim();
-
-            if (!DmxRegex().IsMatch(dmx)) continue;
-            if (!int.TryParse(hdStr, NumberStyles.Integer, CultureInfo.InvariantCulture, out int hdNo)) continue;
-
-            var displayName = string.IsNullOrWhiteSpace(name) ? typ : name;
-            heads.Add(new PatchHead
-            {
-                HeadNo = hdNo,
-                Dmx = dmx,
-                Name = displayName,
-                Type = typ,
-                Role = ClassifyRole(typ, displayName)
-            });
-        }
+        var heads = ParsePatchHtml(html);
 
         if (heads.Count == 0)
         {
@@ -113,7 +165,68 @@ public static partial class MagicQPatchService
         }
 
         MarkDuplicates(heads);
+        ShowWatch.SawPatch(baseUrl, heads);
         return heads;
+    }
+
+    /// <summary>
+    /// Heads of the Patch window. Next to a fixture with separate elements and no dimmer of its own MagicQ lists a virtual one,
+    /// "generic vdim 18ele" with the same head number: that is where the number of elements comes from.
+    /// </summary>
+    public static List<PatchHead> ParsePatchHtml(string html)
+    {
+        var heads = new List<PatchHead>();
+        var virtualElements = new Dictionary<int, int>();
+        int elementColumn = -1;
+        foreach (var row in Regex.Split(html, "<TR>", RegexOptions.IgnoreCase).Skip(1))
+        {
+            if (row.StartsWith("<TH", StringComparison.OrdinalIgnoreCase))
+            {
+                elementColumn = CellsOf(row, "<TH>").FindIndex(t => t.Equals("Ind ele", StringComparison.OrdinalIgnoreCase));
+                continue;
+            }
+            var cols = CellsOf(row, "<TD>");
+            if (cols.Count < 5) continue;
+            bool separate = elementColumn >= 0 && elementColumn < cols.Count &&
+                            cols[elementColumn].Equals("Ind", StringComparison.OrdinalIgnoreCase);
+            var vdim = VirtualDimmerRegex().Match(cols[0]);
+            if (vdim.Success)
+            {
+                if (separate && int.TryParse(cols[2].TrimEnd('v', 'V'), out int owner))
+                    virtualElements[owner] = int.Parse(vdim.Groups[1].Value, CultureInfo.InvariantCulture);
+                continue;
+            }
+            if (!DmxRegex().IsMatch(cols[1]) || !TryParseHeadNo(cols[2], out int headNo)) continue;
+            var name = string.IsNullOrWhiteSpace(cols[4]) ? cols[0] : cols[4];
+            heads.Add(new PatchHead
+            {
+                HeadNo = headNo,
+                Dmx = cols[1],
+                Name = name,
+                Type = cols[0],
+                Role = ClassifyRole(cols[0], name),
+                MultiElement = separate
+            });
+        }
+        foreach (var h in heads)
+            if (virtualElements.TryGetValue(h.HeadNo, out int n)) h.ElementCount = Math.Clamp(n, 1, 512);
+        return heads;
+    }
+
+    private static List<string> CellsOf(string row, string tag) =>
+        Regex.Split(row, tag, RegexOptions.IgnoreCase).Skip(1)
+            .Select(c => WebUtility.HtmlDecode(c.Split('<')[0]).Trim()).ToList();
+
+    /// <summary>Name of the show open on the console, without folder and extension. Empty when its home page does not say. Ask <see cref="ShowWatch"/> instead: this page must be read rarely.</summary>
+    public static async Task<string> FetchShowNameAsync(string baseUrl, CancellationToken ct = default) =>
+        ParseShowName(await GetPageAsync($"{NormalizeBaseUrl(baseUrl)}/", ct));
+
+    public static string ParseShowName(string html)
+    {
+        var m = ShowNameRegex().Match(html);
+        if (!m.Success) return "";
+        var file = WebUtility.HtmlDecode(m.Groups[1].Value).Trim().Split('/', '\\')[^1];
+        return Regex.Replace(file, @"\.(shw|sbk|xhw)$", "", RegexOptions.IgnoreCase).Trim();
     }
 
     public static bool IsLocalUrl(string? baseUrl)
@@ -137,139 +250,6 @@ public static partial class MagicQPatchService
                string.Equals(uri.Host, "::1", StringComparison.OrdinalIgnoreCase);
     }
 
-    public static string? FindActiveShowFile(string? showDir)
-    {
-        var dir = string.IsNullOrWhiteSpace(showDir)
-            ? Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.MyDocuments), "MagicQ", "show")
-            : showDir.Trim();
-
-        if (!Directory.Exists(dir))
-            return null;
-
-        var lastShow = Path.Combine(dir, "lastshow.shw");
-        if (File.Exists(lastShow))
-            return lastShow;
-
-        return Directory.EnumerateFiles(dir, "*.shw", SearchOption.TopDirectoryOnly)
-            .Concat(Directory.EnumerateFiles(dir, "*.sbk", SearchOption.TopDirectoryOnly))
-            .OrderByDescending(File.GetLastWriteTimeUtc)
-            .FirstOrDefault();
-    }
-
-    public static List<PatchHead> ParseShowFilePatch(string showFilePath)
-    {
-        if (string.IsNullOrWhiteSpace(showFilePath) || !File.Exists(showFilePath))
-            return [];
-
-        var typeMap = new Dictionary<int, (string Vendor, string Mode, string Model)>();
-        var heads = new List<PatchHead>();
-        var seen = new HashSet<(int HeadNo, string Dmx)>();
-
-        foreach (var line in File.ReadLines(showFilePath))
-        {
-            if (line.StartsWith("P,", StringComparison.Ordinal))
-            {
-                var tm = ShowHeadTypeRegex().Match(line);
-                if (tm.Success &&
-                    int.TryParse(tm.Groups[1].Value, NumberStyles.HexNumber, CultureInfo.InvariantCulture, out int typeId))
-                {
-                    typeMap[typeId] = (
-                        tm.Groups[2].Value.Trim(),
-                        tm.Groups[3].Value.Trim(),
-                        tm.Groups[4].Value.Trim());
-                }
-                continue;
-            }
-
-            if (!line.StartsWith("L,", StringComparison.Ordinal))
-                continue;
-
-            var lm = ShowChannelZeroRegex().Match(line);
-            if (!lm.Success)
-                continue;
-
-            if (!int.TryParse(lm.Groups[1].Value, NumberStyles.HexNumber, CultureInfo.InvariantCulture, out int absChan) ||
-                !uint.TryParse(lm.Groups[3].Value, NumberStyles.HexNumber, CultureInfo.InvariantCulture, out uint flags) ||
-                !int.TryParse(lm.Groups[4].Value, NumberStyles.HexNumber, CultureInfo.InvariantCulture, out int hTypeId) ||
-                !int.TryParse(lm.Groups[5].Value, NumberStyles.HexNumber, CultureInfo.InvariantCulture, out int headNo))
-            {
-                continue;
-            }
-
-            if (absChan <= 0 || headNo <= 0)
-                continue;
-
-            var chanName = lm.Groups[2].Value.Trim();
-            if (string.Equals(chanName, "vdim", StringComparison.OrdinalIgnoreCase) || (flags & 0x40000u) != 0)
-                continue;
-
-            string dmx = AbsChanToDmx(absChan);
-            if (!seen.Add((headNo, dmx)))
-                continue;
-
-            typeMap.TryGetValue(hTypeId, out var tInfo);
-            var fullType = $"{tInfo.Vendor} {tInfo.Model} {tInfo.Mode}".Trim();
-            var displayName = !string.IsNullOrWhiteSpace(chanName)
-                ? chanName
-                : (!string.IsNullOrWhiteSpace(tInfo.Model) ? tInfo.Model : fullType);
-
-            heads.Add(new PatchHead
-            {
-                HeadNo = headNo,
-                Dmx = dmx,
-                Name = displayName,
-                Type = fullType,
-                Role = ClassifyRole(fullType, displayName)
-            });
-        }
-
-        heads = heads.OrderBy(h => h.HeadNo).ThenBy(h => h.Dmx, StringComparer.Ordinal).ToList();
-        MarkDuplicates(heads);
-        return heads;
-    }
-
-    public static List<OccupiedGroup> ReadOccupiedGroups(string showFilePath)
-    {
-        if (string.IsNullOrWhiteSpace(showFilePath) || !File.Exists(showFilePath))
-            return [];
-
-        var result = new List<OccupiedGroup>();
-        foreach (var line in File.ReadLines(showFilePath))
-        {
-            if (!line.StartsWith("G,", StringComparison.Ordinal)) continue;
-            var m = ShowGroupRegex().Match(line);
-            if (!m.Success) continue;
-            if (!int.TryParse(m.Groups[1].Value, NumberStyles.HexNumber, CultureInfo.InvariantCulture, out int gid)) continue;
-            var name = m.Groups[2].Value.Trim();
-            int.TryParse(m.Groups[3].Value, NumberStyles.HexNumber, CultureInfo.InvariantCulture, out int count);
-            if (count <= 0 && string.IsNullOrEmpty(name)) continue;
-
-            var dmxList = new List<string>();
-            if (count > 0)
-            {
-                var tokens = m.Groups[4].Value.Split(',', StringSplitOptions.RemoveEmptyEntries);
-                for (int i = 0; i < tokens.Length && dmxList.Count < count; i++)
-                {
-                    if (int.TryParse(tokens[i].Trim(), NumberStyles.HexNumber, CultureInfo.InvariantCulture, out int absChan) &&
-                        absChan > 0 && absChan <= 512 * 256)
-                    {
-                        dmxList.Add(AbsChanToDmx(absChan));
-                    }
-                }
-            }
-
-            result.Add(new OccupiedGroup
-            {
-                Id = gid,
-                Name = string.IsNullOrEmpty(name) ? $"G{gid}" : name,
-                Count = count,
-                DmxList = dmxList
-            });
-        }
-
-        return result.OrderBy(g => g.Id).ToList();
-    }
-
     public static async Task<(bool Ok, int LatencyMs, string Message)> ProbeConsoleHttpAsync(
         string baseUrl,
         CancellationToken ct = default)
@@ -280,7 +260,7 @@ public static partial class MagicQPatchService
         var sw = System.Diagnostics.Stopwatch.StartNew();
         try
         {
-            using var resp = await Http.GetAsync($"{baseUrl}/group.html", cts.Token);
+            using var resp = await OneAtATimeAsync(() => Http.GetAsync($"{baseUrl}/group.html", cts.Token), cts.Token);
             sw.Stop();
             if (!resp.IsSuccessStatusCode)
             {
@@ -298,97 +278,70 @@ public static partial class MagicQPatchService
         }
     }
 
-    public static async Task<List<OccupiedGroup>> FetchLiveGroupsAsync(
-        string baseUrl,
-        string? showDir,
-        string? explicitShowFile = null,
-        CancellationToken ct = default)
+    public static async Task<List<OccupiedGroup>> FetchLiveGroupsAsync(string baseUrl, CancellationToken ct = default)
     {
         baseUrl = NormalizeBaseUrl(baseUrl);
-        string? activeShow = null;
-        if (!string.IsNullOrWhiteSpace(explicitShowFile) && File.Exists(explicitShowFile))
-        {
-            activeShow = explicitShowFile;
-        }
-        else if (IsLocalUrl(baseUrl))
-        {
-            activeShow = FindActiveShowFile(showDir);
-        }
-        var byId = (!string.IsNullOrWhiteSpace(activeShow) ? ReadOccupiedGroups(activeShow) : [])
-            .ToDictionary(g => g.Id);
-
-        Exception? httpErr = null;
         try
         {
-            using var resp = await Http.GetAsync($"{baseUrl}/group.html", ct);
-            if (!resp.IsSuccessStatusCode)
-                throw new InvalidOperationException($"MagicQ group.html вернул HTTP {(int)resp.StatusCode}.");
+            var groups = ParseGroupsHtml(await GetPageAsync($"{baseUrl}/group.html", ct));
+            ShowWatch.SawGroups(baseUrl, groups);
+            return groups;
+        }
+        catch (Exception) when (!ct.IsCancellationRequested)
+        {
+            ShowWatch.Lost(baseUrl);
+            throw;
+        }
+    }
 
-            var html = await resp.Content.ReadAsStringAsync(ct);
-            int idx = html.IndexOf("GROUP WINDOW", StringComparison.OrdinalIgnoreCase);
-            var tableHtml = idx >= 0 ? html[idx..] : html;
+    public static List<OccupiedGroup> ParseGroupsHtml(string html)
+    {
+        var byId = new SortedDictionary<int, OccupiedGroup>();
+        int idx = html.IndexOf("GROUP WINDOW", StringComparison.OrdinalIgnoreCase);
+        var tableHtml = idx >= 0 ? html[idx..] : html;
 
-            foreach (Match m in HtmlGroupCellRegex().Matches(tableHtml))
+        foreach (Match m in HtmlGroupCellRegex().Matches(tableHtml))
+        {
+            if (!int.TryParse(m.Groups[1].Value, NumberStyles.Integer, CultureInfo.InvariantCulture, out int gid) || gid <= 0)
+                continue;
+
+            var tail = WebUtility.HtmlDecode(m.Groups[2].Value).Trim();
+            if (string.IsNullOrEmpty(tail))
+                continue;
+
+            string name = $"G{gid}";
+            int count = 0;
+            if (int.TryParse(tail, NumberStyles.Integer, CultureInfo.InvariantCulture, out int onlyCount))
             {
-                if (!int.TryParse(m.Groups[1].Value, NumberStyles.Integer, CultureInfo.InvariantCulture, out int gid) || gid <= 0)
-                    continue;
-
-                var tail = WebUtility.HtmlDecode(m.Groups[2].Value).Trim();
-                if (string.IsNullOrEmpty(tail))
-                    continue;
-
-                string name = $"G{gid}";
-                int count = 0;
-                if (int.TryParse(tail, NumberStyles.Integer, CultureInfo.InvariantCulture, out int onlyCount))
+                count = onlyCount;
+            }
+            else
+            {
+                var lastSpace = tail.LastIndexOf(' ');
+                if (lastSpace > 0 &&
+                    int.TryParse(tail[(lastSpace + 1)..], NumberStyles.Integer, CultureInfo.InvariantCulture, out int parsedCount))
                 {
-                    count = onlyCount;
+                    name = tail[..lastSpace].Trim();
+                    count = parsedCount;
                 }
                 else
                 {
-                    var lastSpace = tail.LastIndexOf(' ');
-                    if (lastSpace > 0 &&
-                        int.TryParse(tail[(lastSpace + 1)..], NumberStyles.Integer, CultureInfo.InvariantCulture, out int parsedCount))
-                    {
-                        name = tail[..lastSpace].Trim();
-                        count = parsedCount;
-                    }
-                    else
-                    {
-                        name = tail;
-                    }
-                }
-
-                if (count == 0 && (name == "---" || string.IsNullOrWhiteSpace(name)))
-                    continue;
-
-                if (byId.TryGetValue(gid, out var existing))
-                {
-                    existing.Name = string.IsNullOrWhiteSpace(name) ? $"G{gid}" : name;
-                    existing.Count = count;
-                }
-                else
-                {
-                    byId[gid] = new OccupiedGroup
-                    {
-                        Id = gid,
-                        Name = string.IsNullOrWhiteSpace(name) ? $"G{gid}" : name,
-                        Count = count
-                    };
+                    name = tail;
                 }
             }
-        }
-        catch (Exception ex) when (ex is HttpRequestException or TaskCanceledException or InvalidOperationException)
-        {
-            httpErr = ex;
+
+            if (count == 0 && (name == "---" || string.IsNullOrWhiteSpace(name)))
+                continue;
+
+            byId[gid] = new OccupiedGroup
+            {
+                Id = gid,
+                Name = string.IsNullOrWhiteSpace(name) || name == "---" ? $"G{gid}" : name,
+                Count = count
+            };
         }
 
-        if (byId.Count == 0 && httpErr != null)
-            throw httpErr;
-
-        return byId.Values
-            .Where(g => g.Count > 0 || (!string.IsNullOrWhiteSpace(g.Name) && g.Name != "---"))
-            .OrderBy(g => g.Id)
-            .ToList();
+        return byId.Values.ToList();
     }
 
     public static async Task<LivePlanResult> FetchLivePlanAsync(
@@ -397,14 +350,16 @@ public static partial class MagicQPatchService
         CancellationToken ct = default)
     {
         baseUrl = NormalizeBaseUrl(baseUrl);
-        using var resp = await Http.GetAsync($"{baseUrl}/outputs.html?5=Plan", ct);
-        if (!resp.IsSuccessStatusCode)
-        {
-            throw new InvalidOperationException(
-                $"MagicQ outputs.html вернул HTTP {(int)resp.StatusCode} ({resp.ReasonPhrase}).");
-        }
+        var html = await GetPageAsync($"{baseUrl}/outputs.html", ct);
+        if (ActiveViewOf(html) != PlanView)
+            html = await GetPageAsync($"{baseUrl}/outputs.html?5=Plan", ct);
+        return ParsePlanHtml(html, patch);
+    }
 
-        var html = await resp.Content.ReadAsStringAsync(ct);
+    public const int PlanView = 5;
+
+    public static LivePlanResult ParsePlanHtml(string html, IReadOnlyList<PatchHead>? patch = null)
+    {
         int start = html.IndexOf("OUTPUTS WINDOW", StringComparison.OrdinalIgnoreCase);
         var slice = start >= 0 ? html[start..] : html;
         int end = slice.IndexOf("</TABLE>", StringComparison.OrdinalIgnoreCase);
@@ -417,6 +372,7 @@ public static partial class MagicQPatchService
         var cells = new List<GridCell>();
         var seenTokens = new HashSet<string>(StringComparer.Ordinal);
         var intensities = new Dictionary<int, int>();
+        var elementCounts = new Dictionary<int, int>();
 
         var rows = Regex.Split(slice, @"<TR>", RegexOptions.IgnoreCase);
         int maxCols = 0;
@@ -439,26 +395,14 @@ public static partial class MagicQPatchService
                 var cellText = WebUtility.HtmlDecode(cols[c]).Trim();
                 if (string.IsNullOrEmpty(cellText)) continue;
 
-                var pm = PlanCellRegex().Match(cellText);
-                if (!pm.Success) continue;
-
-                if (!int.TryParse(pm.Groups[1].Value, NumberStyles.Integer, CultureInfo.InvariantCulture, out int headNo) ||
-                    headNo <= 0)
-                {
+                if (!TryParsePlanCell(cellText, out int headNo, out int elemNo, out var rawName, out int? parsedPct))
                     continue;
-                }
 
-                int elemNo = 0;
-                if (pm.Groups[2].Success)
-                    int.TryParse(pm.Groups[2].Value, NumberStyles.Integer, CultureInfo.InvariantCulture, out elemNo);
-
-                var rawName = pm.Groups[3].Value.Trim();
-                int pct = 0;
-                if (int.TryParse(pm.Groups[4].Value, NumberStyles.Integer, CultureInfo.InvariantCulture, out int parsedPct))
-                    pct = Math.Clamp(parsedPct, 0, 100);
-
-                if (!intensities.TryGetValue(headNo, out int prevPct) || pct > prevPct)
+                if (parsedPct is int pct && (!intensities.TryGetValue(headNo, out int prevPct) || pct > prevPct))
                     intensities[headNo] = pct;
+
+                if (elemNo > 0 && (!elementCounts.TryGetValue(headNo, out int prevMax) || elemNo > prevMax))
+                    elementCounts[headNo] = elemNo;
 
                 var tok = elemNo > 0 ? $"{headNo}.{elemNo}" : headNo.ToString(CultureInfo.InvariantCulture);
                 if (!seenTokens.Add(tok)) continue;
@@ -480,69 +424,19 @@ public static partial class MagicQPatchService
             }
         }
 
+        // A multi-element grid prints the first element of a loaded head as "131", right before "131.2".
+        foreach (var c in cells)
+            if (c.ElementNo == 0 && elementCounts.ContainsKey(c.HeadNo) && !seenTokens.Contains($"{c.HeadNo}.1"))
+                c.ElementNo = 1;
+
         return new LivePlanResult
         {
             Width = Math.Max(1, maxCols),
             Height = Math.Max(1, rowIdx),
             Cells = cells,
-            Intensities = intensities
+            Intensities = intensities,
+            ElementCounts = elementCounts
         };
-    }
-
-    public static Dictionary<int, List<int>> ParseShowDimmerChannels(string showFilePath)
-    {
-        var physicalMap = new Dictionary<int, List<int>>();
-        var rgbMap = new Dictionary<int, List<int>>();
-        if (string.IsNullOrWhiteSpace(showFilePath) || !File.Exists(showFilePath))
-            return physicalMap;
-
-        foreach (var line in File.ReadLines(showFilePath))
-        {
-            if (!line.StartsWith("L,", StringComparison.Ordinal)) continue;
-            var m = ShowDimmerChannelRegex().Match(line);
-            if (!m.Success) continue;
-
-            if (!int.TryParse(m.Groups[1].Value, NumberStyles.HexNumber, CultureInfo.InvariantCulture, out int absChan) ||
-                !uint.TryParse(m.Groups[3].Value, NumberStyles.HexNumber, CultureInfo.InvariantCulture, out uint flags) ||
-                !int.TryParse(m.Groups[4].Value, NumberStyles.HexNumber, CultureInfo.InvariantCulture, out int headNo))
-            {
-                continue;
-            }
-
-            if (absChan <= 0 || headNo <= 0) continue;
-            var chanName = m.Groups[2].Value.Trim();
-            if (string.Equals(chanName, "vdim", StringComparison.OrdinalIgnoreCase) || (flags & 0x40000u) != 0)
-                continue;
-
-            if ((flags & 0x1u) != 0)
-            {
-                if (!physicalMap.TryGetValue(headNo, out var list))
-                {
-                    list = [];
-                    physicalMap[headNo] = list;
-                }
-                if (!list.Contains(absChan))
-                    list.Add(absChan);
-            }
-            else if ((flags & 0x2000u) != 0)
-            {
-                if (!rgbMap.TryGetValue(headNo, out var list))
-                {
-                    list = [];
-                    rgbMap[headNo] = list;
-                }
-                if (!list.Contains(absChan))
-                    list.Add(absChan);
-            }
-        }
-
-        var result = new Dictionary<int, List<int>>(physicalMap);
-        foreach (var (headNo, chans) in rgbMap)
-        {
-            if (!result.ContainsKey(headNo))
-                result[headNo] = chans;
-        }
-        return result;
     }
 
     public static async Task<LiveOutputsResult> FetchLiveActiveOutputsAsync(
@@ -550,15 +444,10 @@ public static partial class MagicQPatchService
         CancellationToken ct = default)
     {
         baseUrl = NormalizeBaseUrl(baseUrl);
-        // Never pass ?6=Chans during polling — switching view mode repeatedly crashes mqqt.exe's GUI thread.
-        using var resp = await Http.GetAsync($"{baseUrl}/outputs.html", ct);
-        if (!resp.IsSuccessStatusCode)
-        {
-            throw new InvalidOperationException(
-                $"MagicQ outputs.html вернул HTTP {(int)resp.StatusCode} ({resp.ReasonPhrase}).");
-        }
-
-        var html = await resp.Content.ReadAsStringAsync(ct);
+        // Never pass a view number while polling: switching views repeatedly crashes the console's GUI thread.
+        var html = await GetPageAsync($"{baseUrl}/outputs.html", ct);
+        int view = ActiveViewOf(html);
+        var plan = view == PlanView ? ParsePlanHtml(html) : null;
         int start = html.IndexOf("OUTPUTS WINDOW", StringComparison.OrdinalIgnoreCase);
         var slice = start >= 0 ? html[start..] : html;
         int end = slice.IndexOf("</TABLE>", StringComparison.OrdinalIgnoreCase);
@@ -616,7 +505,7 @@ public static partial class MagicQPatchService
             }
         }
 
-        return new LiveOutputsResult { Intensities = intensities };
+        return new LiveOutputsResult { Intensities = intensities, View = view, Plan = plan };
     }
 
     private static bool TryParseHeadToken(string raw, out int headNo)
@@ -662,14 +551,7 @@ public static partial class MagicQPatchService
             _ => throw new ArgumentException($"Неизвестный тип палитры: {kind}")
         };
 
-        using var resp = await Http.GetAsync($"{baseUrl}/{endpoint}", ct);
-        if (!resp.IsSuccessStatusCode)
-        {
-            throw new InvalidOperationException(
-                $"MagicQ {endpoint} вернул HTTP {(int)resp.StatusCode} ({resp.ReasonPhrase}).");
-        }
-
-        var html = await resp.Content.ReadAsStringAsync(ct);
+        var html = await GetPageAsync($"{baseUrl}/{endpoint}", ct);
         int start = html.IndexOf("WINDOW</EM>", StringComparison.OrdinalIgnoreCase);
         var slice = start >= 0 ? html[start..] : html;
 

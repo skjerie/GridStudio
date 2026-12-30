@@ -50,14 +50,16 @@ public partial class MainWindow : Window
 
             var browserFolder = FindLocalWebView2Folder();
             BootStatus.Text = "Загружаю редактор сетки…";
-            var userData = Path.Combine(
-                Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData),
-                "GridStudioWin", "WebView2");
+            var userData = Environment.GetEnvironmentVariable("GRIDSTUDIO_DATA") is { Length: > 0 }
+                ? Path.Combine(AppPaths.DataDir, "WebView2")
+                : Path.Combine(
+                    Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData),
+                    "GridStudioWin", "WebView2");
             Directory.CreateDirectory(userData);
             var env = await CoreWebView2Environment.CreateAsync(browserFolder, userData);
             await WebView.EnsureCoreWebView2Async(env);
             WebView.CoreWebView2.Settings.AreDefaultContextMenusEnabled = false;
-            WebView.CoreWebView2.Settings.AreBrowserAcceleratorKeysEnabled = false;
+            WebView.CoreWebView2.Settings.AreBrowserAcceleratorKeysEnabled = false; // Ctrl+Z, Ctrl+S and friends belong to the page
             WebView.CoreWebView2.Settings.IsZoomControlEnabled = false;
             WebView.CoreWebView2.Settings.IsPinchZoomEnabled = false;
             WebView.CoreWebView2.Settings.IsStatusBarEnabled = false;

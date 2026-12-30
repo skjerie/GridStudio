@@ -11,14 +11,14 @@ export type ShapeKind =
   | "matrix";
 
 export const SHAPE_OPTIONS: { value: ShapeKind; label: string; title: string }[] = [
-  { value: "circle", label: "◯ Круг", title: "Разложить выбранные приборы по окружности" },
-  { value: "square", label: "□ Квадрат", title: "Разложить выбранные приборы по контуру квадрата" },
-  { value: "rectangle", label: "▭ Прямоуг.", title: "Разложить выбранные приборы по контуру прямоугольника 2:1" },
-  { value: "triangle", label: "△ Треуг.", title: "Разложить выбранные приборы в треугольник / V-клин" },
-  { value: "diamond", label: "◇ Ромб", title: "Разложить выбранные приборы по контуру ромба" },
-  { value: "arc", label: "⌒ Дуга", title: "Разложить выбранные приборы веером / дугой" },
-  { value: "portal", label: "⊓ П-портал", title: "Разложить выбранные приборы П-образным порталом (верх + стойки)" },
-  { value: "matrix", label: "⊞ Матрица", title: "Упаковать выбранные приборы в плотную прямоугольную матрицу" },
+  { value: "circle", label: "Круг", title: "Разложить выбранные приборы по окружности" },
+  { value: "square", label: "Квадрат", title: "Разложить выбранные приборы по контуру квадрата" },
+  { value: "rectangle", label: "Прямоугольник", title: "Разложить выбранные приборы по контуру прямоугольника 2:1" },
+  { value: "triangle", label: "Треугольник", title: "Разложить выбранные приборы в треугольник / V-клин" },
+  { value: "diamond", label: "Ромб", title: "Разложить выбранные приборы по контуру ромба" },
+  { value: "arc", label: "Дуга", title: "Разложить выбранные приборы веером / дугой" },
+  { value: "portal", label: "Портал", title: "Разложить выбранные приборы П-образным порталом (верх + стойки)" },
+  { value: "matrix", label: "Матрица", title: "Упаковать выбранные приборы в плотную прямоугольную матрицу" },
 ];
 
 interface Point {
@@ -266,5 +266,46 @@ export function arrangeCellsInShape(
       x: placed.x,
       y: placed.y,
     };
+  });
+}
+
+/**
+ * Same shapes, but a multi-element fixture is one point of the shape: its elements stay together.
+ */
+export function arrangeHeadsInShape(
+  cells: GridCell[],
+  shape: ShapeKind,
+  minX: number,
+  minY: number,
+): GridCell[] {
+  const byHead = new Map<number, GridCell[]>();
+  for (const c of cells) {
+    const list = byHead.get(c.headNo);
+    if (list) list.push(c);
+    else byHead.set(c.headNo, [c]);
+  }
+  const blocks = new Map(
+    [...byHead.entries()].map(([head, list]) => {
+      const x = Math.min(...list.map((c) => c.x));
+      const y = Math.min(...list.map((c) => c.y));
+      return [head, { x, y, list }] as const;
+    }),
+  );
+  const all = [...blocks.values()];
+  const stepX = Math.max(...all.map((b) => Math.max(...b.list.map((c) => c.x)) - b.x + 1));
+  const stepY = Math.max(...all.map((b) => Math.max(...b.list.map((c) => c.y)) - b.y + 1));
+  const points = arrangeCellsInShape(
+    all.map((b) => ({ ...b.list[0], x: b.x, y: b.y })),
+    shape,
+    minX,
+    minY,
+  );
+  return points.flatMap((p) => {
+    const b = blocks.get(p.headNo)!;
+    return b.list.map((c) => ({
+      ...c,
+      x: minX + (p.x - minX) * stepX + (c.x - b.x),
+      y: minY + (p.y - minY) * stepY + (c.y - b.y),
+    }));
   });
 }

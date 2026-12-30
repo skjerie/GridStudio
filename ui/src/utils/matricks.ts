@@ -1,4 +1,4 @@
-import { GridCell } from "../types";
+import type { GridCell } from "../types";
 
 /**
  * Splits grid cells into MAtricks-style sub-selections (Blocks / Wings / Groups)

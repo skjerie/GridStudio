@@ -541,3 +541,59 @@ test("Case 13: radial_out & radial_in center (cx, cy) circular ripple", () => {
   assert.equal(flipOrderMode("clock_cw"), "clock_ccw");
   assert.equal(flipOrderMode("selection"), "selection");
 });
+
+function fullGrid(w: number, h: number): GridCell[] {
+  const out: GridCell[] = [];
+  let hn = 1;
+  for (let y = 1; y <= h; y++) for (let x = 1; x <= w; x++) out.push(cell(x, y, hn++));
+  return out;
+}
+
+test("Case 14: radial_out keeps tie-break order inside every wave (no float noise between equal radii)", () => {
+  // Math.hypot(1,12) !== Math.hypot(8,9) although both radii are sqrt(145); 7x10 used to break.
+  for (const [w, h] of [[7, 10], [9, 9], [12, 8], [25, 25]]) {
+    const cx = (1 + w) / 2;
+    const cy = (1 + h) / 2;
+    const steps = computeGeometricOrder(fullGrid(w, h), "radial_out");
+    const waves = new Map<number, GridCell[]>();
+    for (const s of steps) waves.set(s.waveRank, [...(waves.get(s.waveRank) ?? []), s.cell]);
+    for (const cells of waves.values()) {
+      for (let i = 1; i < cells.length; i++) {
+        const a = cells[i - 1];
+        const b = cells[i];
+        const ka = [Math.abs(a.x - cx), Math.abs(a.y - cy), a.x, a.y];
+        const kb = [Math.abs(b.x - cx), Math.abs(b.y - cy), b.x, b.y];
+        let cmp = 0;
+        for (let k = 0; k < 4 && cmp === 0; k++) cmp = ka[k] - kb[k];
+        assert.ok(cmp <= 0, `${w}x${h}: (${a.x},${a.y}) must not come after (${b.x},${b.y}) in one wave`);
+      }
+    }
+  }
+});
+
+test("Case 15: odd_even on a 2D grid alternates columns, not list positions", () => {
+  // 6x4: odd columns 1,3,5 (all 4 rows each) come first, then even columns 2,4,6.
+  const steps = computeGeometricOrder(fullGrid(6, 4), "odd_even");
+  const firstHalf = steps.slice(0, 12).map((s) => s.cell.x);
+  const secondHalf = steps.slice(12).map((s) => s.cell.x);
+  assert.ok(firstHalf.every((x) => x % 2 === 1), "first 12 steps are odd columns");
+  assert.ok(secondHalf.every((x) => x % 2 === 0), "last 12 steps are even columns");
+  // 5x5: the old result was a checkerboard; now odd columns 1,3,5 = 15 cells.
+  const sq = computeGeometricOrder(fullGrid(5, 5), "odd_even");
+  assert.ok(sq.slice(0, 15).every((s) => s.cell.x % 2 === 1));
+  // Vertical column keeps old behaviour.
+  const col = [cell(2, 1, 10), cell(2, 2, 20), cell(2, 3, 30), cell(2, 4, 40), cell(2, 5, 50)];
+  assert.deepEqual(headsOf(computeGeometricOrder(col, "odd_even")), [10, 30, 50, 20, 40]);
+});
+
+test("left to right runs row after row, and a wave takes whole columns", () => {
+  const block = [1, 2, 3, 4, 5, 6].map((n) => cell(((n - 1) % 3) + 1, n > 3 ? 2 : 1, n));
+  assert.deepEqual(headsOf(computeGeometricOrder(block, "rows_lr")), [1, 2, 3, 4, 5, 6]);
+  assert.deepEqual(headsOf(computeGeometricOrder(block, "rows_rl")), [3, 2, 1, 6, 5, 4]);
+  assert.deepEqual(headsOf(computeGeometricOrder(block, "cols_tb")), [1, 4, 2, 5, 3, 6]);
+  assert.deepEqual(headsOf(computeGeometricOrder(block, "cols_bt")), [4, 1, 5, 2, 6, 3]);
+  assert.deepEqual(computeGeometricOrder(block, "x_asc").map((s) => s.waveRank), [1, 1, 2, 2, 3, 3]);
+  const steps = computeGeometricOrder(block, "rows_lr");
+  const arrows = computeVisualFlowArrows(steps, "rows_lr", computeSelectionGeometry(block).bounds);
+  assert.ok(arrows.length === 4 && arrows.every((a) => a.from.y === a.to.y && a.to.x > a.from.x));
+});
